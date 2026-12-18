@@ -34,6 +34,24 @@ let authState = JSON.parse(localStorage.getItem('akyol_auth_v5') || 'null');
 let viewMode = localStorage.getItem('akyol_view_mode') || 'seller';
 let appTheme = localStorage.getItem('akyol_theme') || 'light';
 document.documentElement.setAttribute('data-theme', appTheme);
+let uiPrefs = JSON.parse(localStorage.getItem('akyol_ui_prefs') || '{"accent":"","border":"","radius":"14","fontScale":"1"}');
+
+function applyUiPrefs() {
+  document.documentElement.setAttribute('data-theme', appTheme);
+  const root = document.documentElement.style;
+  if (uiPrefs.accent) {
+    root.setProperty('--primary', uiPrefs.accent);
+    root.setProperty('--primary-hover', uiPrefs.accent);
+  } else {
+    root.removeProperty('--primary');
+    root.removeProperty('--primary-hover');
+  }
+  if (uiPrefs.border) root.setProperty('--border', uiPrefs.border);
+  else root.removeProperty('--border');
+  root.setProperty('--radius', `${uiPrefs.radius || 14}px`);
+  root.setProperty('--font-scale', uiPrefs.fontScale || '1');
+}
+applyUiPrefs();
 
 const uiState = {
   tab: 'catalog',
@@ -661,25 +679,21 @@ function renderToner() {
     ${filtered.length ? `<div class="product-grid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:12px">${filtered.slice(0, 80).map(x => productCard(x.p)).join('')}</div>`
       : emptyState('Ничего не найдено', 'Попробуйте сменить тип печати (Струйный / Лазерный) или сбросить фильтр.')}`;
 }
-
-/* === ЧАСТЬ 6A/6: ИНЖЕНЕРНАЯ СБОРКА ПК (СОКЕТЫ, TDP, МОЩНОСТЬ ВТ, EXCEL) === */
+/* === ЧАСТЬ 6A/6: ИНЖЕНЕРНАЯ СБОРКА ПК (DUAL RAM, МОЩНОСТЬ БП, EXCEL) === */
 const pcState = {
-  budgetTmt: 10000, profile: 'office', cpuVendor: 'all', needCase: true, needHdd: false,
+  budgetTmt: 10000, profile: 'office', cpuVendor: 'all', needCase: true, needHdd: false, ramQty: 1,
   slots: { cpu: null, cooler: null, mb: null, ram: null, gpu: null, ssd: null, hdd: null, psu: null, pc_case: null }
 };
 
 function hasIntegratedGpu(p) {
   if (!p) return true;
   const raw = `${p.name || ''} ${p.tally_name || ''}`.toLowerCase();
-  // AMD: встроенная графика есть только у моделей с индексом G / GE / GT (например, 5600G, 4600G, 3200G), Ryzen 7000/8000/9000 (кроме 7500F/8400F) и Athlon
   if (/\b(amd|ryzen|athlon)\b/i.test(raw)) {
     if (/\b\d{4}f\b/i.test(raw)) return false;
     return /\b(ryzen\s*[357]\s*\d{4}g[et]?|ryzen\s*[579]\s*[789]\d{3}|athlon)\b/i.test(raw);
   }
-  // Intel: без видеоядра все модели с индексом F или KF (например, i3-12100F, i5-12400F, i7-10700F, i7-14700KF)
   return !/\b(i[3579]-?\d{4,5}k?f|245k?f|265k?f|285k?f)\b/i.test(raw);
 }
-
 
 function detectSocket(raw) {
   const m = raw.match(/\b(lga\s*1851|lga\s*1700|lga\s*1200|lga\s*1151|lga\s*1150|lga\s*1155|am5|am4|am3)\b/i);
@@ -726,7 +740,7 @@ function parseGpuWatt(raw) {
 function extractPcSpecs(p) {
   const raw = `${p.name || ''} ${p.tally_name || ''} ${JSON.stringify(p.specs || {})}`.toLowerCase();
   const ramM = raw.match(/\b(ddr5|ddr4|ddr3)\b/i);
-  const wattM = raw.match(/\b(350|400|450|500|550|600|650|700|750|800|850|1000|1200)\s*(?:w|вт)\b/i);
+  const wattM = raw.match(/\b(300|350|400|450|500|550|600|650|700|750|800|850|1000|1200)\s*(?:w|вт)\b/i);
   const vendor = /\b(amd|ryzen|athlon)\b/i.test(raw) ? 'AMD' : (/\b(intel|core|pentium|celeron)\b/i.test(raw) ? 'Intel' : '');
   const isGamingGpu = /\b(rtx|gtx|radeon\s*rx|arc\s*a[57])\b/i.test(raw) && !/\b(gt\s*710|gt\s*730|gt\s*1030|gt\s*610|rx\s*550)\b/i.test(raw);
   return {
@@ -761,7 +775,7 @@ function calcPcSystemWatts(slots) {
   let w = 0;
   if (slots.cpu) w += extractPcSpecs(slots.cpu).tdp;
   if (slots.mb) w += /z\d{3}|x\d{3}|b\d{3}/i.test(slots.mb.name) ? 45 : 35;
-  if (slots.ram) w += 10;
+  if (slots.ram) w += 8 * pcState.ramQty;
   if (slots.gpu) w += extractPcSpecs(slots.gpu).gpuWatt;
   if (slots.ssd) w += 6;
   if (slots.hdd) w += 14;
@@ -770,10 +784,17 @@ function calcPcSystemWatts(slots) {
   return w;
 }
 
+function getInstalledPsuWatts(slots) {
+  const src = slots.psu || (slots.pc_case && (slots.pc_case.category || '').toUpperCase().includes('WITH PSU') ? slots.pc_case : null);
+  if (!src) return { watts: 0, label: 'Не выбран' };
+  const raw = `${src.name || ''} ${src.tally_name || ''} ${JSON.stringify(src.specs || {})}`;
+  const m = raw.match(/\b(300|350|400|450|500|550|600|650|700|750|800|850|1000|1200)\s*(?:w|вт)\b/i);
+  const w = m ? parseInt(m[1], 10) : 450;
+  return { watts: w, label: slots.psu ? `${w} Вт` : `${w} Вт (встроен в корпус)` };
+}
+
 function getAllAvailableGpus() {
-  return products
-    .filter(p => classifyPcComponent(p) === 'gpu')
-    .sort((a, b) => (a.price_usd || 0) - (b.price_usd || 0));
+  return products.filter(p => classifyPcComponent(p) === 'gpu').sort((a, b) => (a.price_usd || 0) - (b.price_usd || 0));
 }
 
 function getPcSlotOptions(slotKey) {
@@ -786,7 +807,6 @@ function getPcSlotOptions(slotKey) {
     if (classifyPcComponent(p) !== slotKey) return false;
     const sp = extractPcSpecs(p);
     const catU = (p.category || '').toUpperCase();
-
     if (slotKey === 'cpu' && pcState.cpuVendor !== 'all' && sp.vendor !== pcState.cpuVendor) return false;
     if (slotKey === 'cooler' && cpuS && cpuS.tdp >= 125 && sp.watt > 0 && sp.watt < cpuS.tdp) return false;
     if (slotKey === 'mb' && cpuS?.socket && (!sp.socket || cpuS.socket !== sp.socket)) return false;
@@ -801,6 +821,14 @@ function getPcSlotOptions(slotKey) {
     if (slotKey === 'pc_case' && pcState.profile === 'gaming' && catU.includes('WITH PSU')) return false;
     return true;
   }).sort((a, b) => (a.price_usd || 0) - (b.price_usd || 0));
+}
+
+function calcCurrentBuildTmt() {
+  return Object.entries(pcState.slots).reduce((s, [k, p]) => {
+    if (!p) return s;
+    const mult = k === 'ram' ? pcState.ramQty : 1;
+    return s + calcTmt(p.price_usd || 0) * mult;
+  }, 0);
 }
 
 function autoBuildPc() {
@@ -818,6 +846,7 @@ function autoBuildPc() {
   };
 
   pcState.slots = { cpu: null, cooler: null, mb: null, ram: null, gpu: null, ssd: null, hdd: null, psu: null, pc_case: null };
+  pcState.ramQty = 1;
   const allCpus = getPcSlotOptions('cpu');
   const igpuCpus = allCpus.filter(hasIntegratedGpu);
   const cpuPool = isGaming ? allCpus : (igpuCpus.length ? igpuCpus : allCpus);
@@ -826,7 +855,16 @@ function autoBuildPc() {
 
   pcState.slots.cooler = pick(getPcSlotOptions('cooler'), maxUsd * w.cooler);
   pcState.slots.mb = pick(getPcSlotOptions('mb'), maxUsd * w.mb);
-  pcState.slots.ram = pick(getPcSlotOptions('ram'), maxUsd * w.ram);
+
+  const ramOpts = getPcSlotOptions('ram');
+  const dualRams = ramOpts.filter(r => (r.total_stock || 0) >= 2 && (r.price_usd || 0) * 2 <= maxUsd * w.ram * 1.2);
+  if (dualRams.length) {
+    pcState.slots.ram = dualRams[dualRams.length - 1];
+    pcState.ramQty = 2;
+  } else {
+    pcState.slots.ram = pick(ramOpts, maxUsd * w.ram);
+    pcState.ramQty = 1;
+  }
 
   const allGpus = getAllAvailableGpus();
   const gamingGpus = getPcSlotOptions('gpu');
@@ -853,18 +891,21 @@ function autoBuildPc() {
   }
   if (!usedCaseWithPsu) pcState.slots.psu = pick(getPcSlotOptions('psu'), maxUsd * w.psu);
 
-  // Строгая подгонка вниз, если итоговая цена в TMT превышает бюджет
   const trimOrder = isGaming
     ? ['gpu', 'cpu', 'mb', 'ram', 'ssd', 'pc_case', 'cooler', 'psu']
     : ['cpu', 'mb', 'ram', 'ssd', 'pc_case', 'cooler', 'psu'];
 
   for (let pass = 0; pass < 20; pass++) {
-    const curTmt = Object.values(pcState.slots).filter(Boolean).reduce((s, p) => s + calcTmt(p.price_usd || 0), 0);
-    if (curTmt <= budgetLimit) break;
+    if (calcCurrentBuildTmt() <= budgetLimit) break;
     let reduced = false;
     for (const key of trimOrder) {
       const curItem = pcState.slots[key];
       if (!curItem) continue;
+      if (key === 'ram' && pcState.ramQty === 2) {
+        pcState.ramQty = 1;
+        reduced = true;
+        break;
+      }
       let opts = key === 'gpu' ? allGpus : getPcSlotOptions(key);
       if (key === 'cpu' && !isGaming && igpuCpus.length) opts = opts.filter(hasIntegratedGpu);
       const cheaper = opts.filter(x => (x.price_usd || 0) < (curItem.price_usd || 0));
@@ -879,6 +920,10 @@ function autoBuildPc() {
     }
     if (!reduced) break;
   }
+
+  if (pcState.slots.cpu && !hasIntegratedGpu(pcState.slots.cpu) && !pcState.slots.gpu && allGpus.length) {
+    pcState.slots.gpu = allGpus[0];
+  }
 }
 
 function exportPcToExcel() {
@@ -887,30 +932,34 @@ function exportPcToExcel() {
     ram: 'Оперативная память', gpu: 'Видеокарта', ssd: 'Накопитель SSD',
     hdd: 'Жёсткий диск HDD', psu: 'Блок питания', pc_case: 'Корпус ПК'
   };
-  const rows = [['№', 'Компонент', 'Артикул Tally', 'Наименование в Tally', 'Наименование на сайте', 'Кол-во', 'Цена TMT', 'Цена USD']];
+  const rows = [['№', 'Компонент', 'Артикул Tally', 'Наименование в Tally', 'Наименование на сайте', 'Кол-во', 'Цена TMT', 'Сумма TMT', 'Сумма USD']];
   let idx = 1;
   let sumTmt = 0;
   let sumUsd = 0;
 
   Object.entries(pcState.slots).forEach(([key, p]) => {
     if (!p) return;
-    const tmt = calcTmt(p.price_usd || 0);
-    const usd = Number(p.price_usd || 0);
-    sumTmt += tmt;
-    sumUsd += usd;
+    const qty = key === 'ram' ? pcState.ramQty : 1;
+    const tmtUnit = calcTmt(p.price_usd || 0);
+    const usdUnit = Number(p.price_usd || 0);
+    const lineTmt = tmtUnit * qty;
+    const lineUsd = usdUnit * qty;
+    sumTmt += lineTmt;
+    sumUsd += lineUsd;
     rows.push([
       idx++,
       slotNames[key] || key,
       p.sku || '',
       p.tally_name || p.name || '',
       p.name || '',
-      1,
-      tmt,
-      usd.toFixed(2).replace('.', ',')
+      qty,
+      tmtUnit,
+      lineTmt,
+      lineUsd.toFixed(2).replace('.', ',')
     ]);
   });
 
-  rows.push(['', '', '', 'ИТОГО ПО СБОРКЕ:', '', '', sumTmt, sumUsd.toFixed(2).replace('.', ',')]);
+  rows.push(['', '', '', 'ИТОГО ПО СБОРКЕ:', '', '', '', sumTmt, sumUsd.toFixed(2).replace('.', ',')]);
   const csvContent = '\uFEFF' + rows.map(r => r.map(cell => `"${String(cell).replace(/"/g, '""')}"`).join(';')).join('\r\n');
   const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
   const a = document.createElement('a');
@@ -927,11 +976,12 @@ function renderPcBuilder() {
     if (gpus.length) pcState.slots.gpu = gpus[0];
   }
   const chosen = Object.values(pcState.slots).filter(Boolean);
-  const totalUsd = chosen.reduce((s, p) => s + (p.price_usd || 0), 0);
-  const totalTmt = chosen.reduce((s, p) => s + calcTmt(p.price_usd || 0), 0);
+  const totalUsd = Object.entries(pcState.slots).reduce((s, [k, p]) => s + (p ? (p.price_usd || 0) * (k === 'ram' ? pcState.ramQty : 1) : 0), 0);
+  const totalTmt = calcCurrentBuildTmt();
   const diffTmt = (Number(pcState.budgetTmt) || 0) - totalTmt;
   const sysWatts = calcPcSystemWatts(pcState.slots);
   const recPsu = Math.max(350, Math.ceil((sysWatts * 1.25) / 50) * 50);
+  const psuInfo = getInstalledPsuWatts(pcState.slots);
   const caseHasPsu = pcState.slots.pc_case && (pcState.slots.pc_case.category || '').toUpperCase().includes('WITH PSU');
 
   const slotDefs = [
@@ -950,12 +1000,11 @@ function renderPcBuilder() {
   const cpuS = pcState.slots.cpu ? extractPcSpecs(pcState.slots.cpu) : null;
   const mbS = pcState.slots.mb ? extractPcSpecs(pcState.slots.mb) : null;
   const ramS = pcState.slots.ram ? extractPcSpecs(pcState.slots.ram) : null;
-  const psuS = pcState.slots.psu ? extractPcSpecs(pcState.slots.psu) : null;
   if (cpuS?.socket && mbS?.socket && cpuS.socket !== mbS.socket) issues.push(`Несовместимый сокет: CPU (${cpuS.socket}) ≠ Плата (${mbS.socket})`);
   if (mbS?.ram && ramS?.ram && mbS.ram !== ramS.ram) issues.push(`Несовместимая ОЗУ: Плата (${mbS.ram}) ≠ Память (${ramS.ram})`);
-  if (!caseHasPsu && psuS?.watt > 0 && psuS.watt < recPsu) issues.push(`Слабый БП (${psuS.watt}W) — для системы ${sysWatts}W нужен БП от ${recPsu}W`);
+  if (psuInfo.watts > 0 && psuInfo.watts < recPsu) issues.push(`Слабый БП (${psuInfo.label}) — для системы ${sysWatts}W нужен БП от ${recPsu}W`);
 
-  return `${titleBlock('Инженерная сборка ПК', 'Совместимость по сокету, TDP, мощности БП и профилю использования')}
+  return `${titleBlock('Инженерная сборка ПК', 'Совместимость по сокету, Dual-Channel ОЗУ, мощности БП и выгрузка в Excel')}
     <div class="card panel fade-in" style="margin-bottom:14px">
       <div style="display:flex;flex-wrap:wrap;gap:12px;align-items:flex-end">
         <div><label class="field-label">Бюджет (TMT)</label><input class="field" type="number" step="500" data-field="pc-budget" value="${pcState.budgetTmt}" style="width:140px"></div>
@@ -974,7 +1023,7 @@ function renderPcBuilder() {
       <div style="display:flex;gap:16px;flex-wrap:wrap;margin-top:12px;font-size:13px">
         <label style="cursor:pointer;display:flex;align-items:center;gap:6px"><input type="checkbox" data-field="pc-need-case" ${pcState.needCase ? 'checked' : ''}> Нужен корпус ПК</label>
         <label style="cursor:pointer;display:flex;align-items:center;gap:6px"><input type="checkbox" data-field="pc-need-hdd" ${pcState.needHdd ? 'checked' : ''}> Добавить второй диск (HDD)</label>
-        <span class="chip">⚡ Потребление ПК: <strong>~${sysWatts} Вт</strong> (БП от ${recPsu}W)</span>
+        <span class="chip">⚡ Потребление: <strong>~${sysWatts} Вт</strong> · БП: <strong>${esc(psuInfo.label)}</strong></span>
       </div>
       ${issues.length ? `<div style="margin-top:10px;padding:10px;background:#FEF2F2;border:1px solid #FECACA;border-radius:8px;color:#B91C1C;font-size:13px">${issues.map(i => `⚠️ ${esc(i)}`).join('<br>')}</div>`
         : (chosen.length ? `<div style="margin-top:10px;padding:8px 10px;background:#ECFDF5;border:1px solid #A7F3D0;border-radius:8px;color:#047857;font-size:13px">✅ Все комплектующие совместимы и сбалансированы</div>` : '')}
@@ -985,10 +1034,17 @@ function renderPcBuilder() {
           const cur = pcState.slots[s.key];
           const opts = s.key === 'gpu' ? getAllAvailableGpus() : getPcSlotOptions(s.key);
           const merged = cur && !opts.some(x => x.id === cur.id) ? [cur, ...opts] : opts;
+          const mult = s.key === 'ram' ? pcState.ramQty : 1;
           return `<div style="padding:10px;border:1px solid var(--border);border-radius:10px;background:var(--chip-bg)">
-            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
-              <span style="font-size:12px;font-weight:700;color:var(--muted)">${s.label} (${merged.length})</span>
-              ${cur ? `<strong style="font-size:13px;color:var(--primary)">${fmt(calcTmt(cur.price_usd), 0)} TMT <span class="muted" style="font-weight:400">($${fmt(cur.price_usd)})</span></strong>` : ''}
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;gap:6px;flex-wrap:wrap">
+              <div style="display:flex;align-items:center;gap:6px">
+                <span style="font-size:12px;font-weight:700;color:var(--muted)">${s.label} (${merged.length})</span>
+                ${s.key === 'ram' && cur ? `<div class="btn-group">
+                  <button type="button" data-action="pc-ram-qty" data-value="1" class="${pcState.ramQty === 1 ? 'selected' : ''}" style="padding:2px 8px;font-size:11px">1 шт.</button>
+                  <button type="button" data-action="pc-ram-qty" data-value="2" class="${pcState.ramQty === 2 ? 'selected' : ''}" style="padding:2px 8px;font-size:11px">2 шт. (Dual)</button>
+                </div>` : ''}
+              </div>
+              ${cur ? `<strong style="font-size:13px;color:var(--primary)">${fmt(calcTmt(cur.price_usd) * mult, 0)} TMT <span class="muted" style="font-weight:400">($${fmt(cur.price_usd * mult)})</span></strong>` : ''}
             </div>
             <div style="display:flex;gap:8px;align-items:center">
               ${cur?.image ? `<img src="${escapeAttr(cur.image)}" onerror="this.style.display='none'" style="width:40px;height:40px;object-fit:contain;background:#fff;border-radius:6px;padding:2px;flex-shrink:0">` : ''}
@@ -1002,8 +1058,9 @@ function renderPcBuilder() {
       </div>
       <div class="card panel" style="position:sticky;top:70px">
         <div style="font-weight:800;font-size:16px;margin-bottom:12px">Итоговая сводка сборки</div>
-        <div style="display:flex;justify-content:space-between;font-size:14px;margin-bottom:6px"><span class="muted">Деталей выбрано:</span><strong>${chosen.length} шт.</strong></div>
-        <div style="display:flex;justify-content:space-between;font-size:14px;margin-bottom:6px"><span class="muted">Расчётная мощность:</span><strong>~${sysWatts} Вт</strong></div>
+        <div style="display:flex;justify-content:space-between;font-size:14px;margin-bottom:6px"><span class="muted">Деталей выбрано:</span><strong>${chosen.length + (pcState.slots.ram && pcState.ramQty === 2 ? 1 : 0)} шт.</strong></div>
+        <div style="display:flex;justify-content:space-between;font-size:14px;margin-bottom:6px"><span class="muted">Потребление системы:</span><strong>~${sysWatts} Вт</strong></div>
+        <div style="display:flex;justify-content:space-between;font-size:14px;margin-bottom:6px"><span class="muted">Установленный БП:</span><strong>${esc(psuInfo.label)}</strong></div>
         <div style="display:flex;justify-content:space-between;font-size:14px;margin-bottom:6px"><span class="muted">Рекомендуемый БП:</span><strong>от ${recPsu} Вт</strong></div>
         <div style="border-top:1px solid var(--border);margin:10px 0;padding-top:10px">
           <div style="display:flex;justify-content:space-between;font-size:19px;color:var(--primary);font-weight:800"><span>Итого TMT:</span><span>${fmt(totalTmt, 0)} TMT</span></div>
@@ -1015,6 +1072,7 @@ function renderPcBuilder() {
       </div>
     </div>`;
 }
+
 
 let whTab = 'S1EFO';
 
@@ -1078,33 +1136,68 @@ function renderModeration() {
 }
 
 function renderSettings() {
-  return `${titleBlock('Настройки администратора', 'Тема оформления, синхронизация Google Drive и единый курс валюты')}
+  const themes = [
+    { id: 'light', label: '☀️ Светлая' },
+    { id: 'dark', label: '🌙 Тёмная' },
+    { id: 'tally', label: '📗 Tally' },
+    { id: 'excel', label: '📊 Excel' }
+  ];
+  const accents = ['', '#2563EB', '#107C41', '#2B7A53', '#7C3AED', '#EA580C', '#0891B2'];
+  const borders = ['', '#94A3B8', '#3B82F6', '#10B981', '#F59E0B', '#8B5CF6'];
+
+  return `${titleBlock('Оформление и настройки', 'Выбор темы (Светлая, Тёмная, Tally, Excel), цвета обводки и размера текста')}
     <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px">
       <div class="card panel">
-        <div style="font-weight:700;margin-bottom:10px">Тема оформления</div>
+        <div style="font-weight:700;margin-bottom:10px">Стиль оформления (4 темы)</div>
         <div class="btn-group">
-          <button type="button" data-action="set-theme" data-value="light" class="${appTheme === 'light' ? 'selected' : ''}">☀️ Светлая</button>
-          <button type="button" data-action="set-theme" data-value="dark" class="${appTheme === 'dark' ? 'selected' : ''}">🌙 Тёмная</button>
+          ${themes.map(t => `<button type="button" data-action="set-theme" data-value="${t.id}" class="${appTheme === t.id ? 'selected' : ''}">${t.label}</button>`).join('')}
+        </div>
+        <div style="margin-top:14px;font-weight:700;font-size:13px;margin-bottom:6px">Цвет акцента и кнопок</div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          ${accents.map(c => `<button type="button" data-action="ui-accent" data-value="${c}" style="width:28px;height:28px;border-radius:50%;border:2px solid ${uiPrefs.accent === c ? 'var(--text)' : 'var(--border)'};background:${c || 'var(--chip-bg)'};cursor:pointer" title="${c || 'По умолчанию'}">${c ? '' : '↺'}</button>`).join('')}
+        </div>
+        <div style="margin-top:14px;font-weight:700;font-size:13px;margin-bottom:6px">Цвет обводки карточек</div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          ${borders.map(c => `<button type="button" data-action="ui-border" data-value="${c}" style="width:28px;height:28px;border-radius:8px;border:3px solid ${c || 'var(--border)'};background:var(--card);cursor:pointer" title="${c || 'По умолчанию'}">${c ? '' : '↺'}</button>`).join('')}
         </div>
       </div>
+
       <div class="card panel">
-        <div style="font-weight:700;margin-bottom:10px">Единый курс валюты (TMT за 1 USD)</div>
-        <div style="display:flex;gap:8px">
+        <div style="font-weight:700;margin-bottom:10px">Комфорт чтения и форма карточек</div>
+        <div style="margin-bottom:12px">
+          <label class="field-label">Размер шрифта</label>
+          <div class="btn-group">
+            <button type="button" data-action="ui-font" data-value="0.92" class="${uiPrefs.fontScale === '0.92' ? 'selected' : ''}">Компактный</button>
+            <button type="button" data-action="ui-font" data-value="1" class="${uiPrefs.fontScale === '1' ? 'selected' : ''}">Обычный</button>
+            <button type="button" data-action="ui-font" data-value="1.12" class="${uiPrefs.fontScale === '1.12' ? 'selected' : ''}">Крупный</button>
+          </div>
+        </div>
+        <div style="margin-bottom:12px">
+          <label class="field-label">Скругление углов</label>
+          <div class="btn-group">
+            <button type="button" data-action="ui-radius" data-value="4" class="${uiPrefs.radius === '4' ? 'selected' : ''}">Строгие (Excel)</button>
+            <button type="button" data-action="ui-radius" data-value="14" class="${uiPrefs.radius === '14' ? 'selected' : ''}">Мягкие</button>
+            <button type="button" data-action="ui-radius" data-value="20" class="${uiPrefs.radius === '20' ? 'selected' : ''}">Плавные</button>
+          </div>
+        </div>
+        <button type="button" class="btn" data-action="ui-reset">Сбросить стиль по умолчанию</button>
+      </div>
+
+      ${authState.canAdmin ? `<div class="card panel">
+        <div style="font-weight:700;margin-bottom:10px">Курс валюты и база (Админ)</div>
+        <div style="display:flex;gap:8px;margin-bottom:12px">
           <input id="storeRateInput" class="field" type="number" step="0.1" value="${getRate()}">
-          <button type="button" class="btn btn-primary" data-action="save-rates">Сохранить курс</button>
+          <button type="button" class="btn btn-primary" data-action="save-rates">Курс</button>
         </div>
-      </div>
-      <div class="card panel">
-        <div style="font-weight:700;margin-bottom:10px">Синхронизация базы (GZIP)</div>
         <div style="display:flex;gap:8px;margin-bottom:10px">
           <input id="driveIdInput" class="field" value="${escapeAttr(localStorage.getItem('GDRIVE_FILE_ID') || DEFAULT_DRIVE_ID)}">
-          <button type="button" class="btn btn-primary" data-action="save-drive">OK</button>
+          <button type="button" class="btn btn-primary" data-action="save-drive">ID</button>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
           <button type="button" class="btn btn-primary" data-action="sync-drive">☁️ Google Drive</button>
           <label class="btn" style="cursor:pointer">📁 Импорт файла<input type="file" id="manualFileInput" accept=".gz,.json" style="display:none"></label>
         </div>
-      </div>
+      </div>` : ''}
     </div>`;
 }
 
@@ -1120,7 +1213,7 @@ function renderShell() {
     ...(authState.canContacts ? [{ id: 'contacts', label: 'Контакты', icon: '📞' }] : []),
     { id: 'quote', label: `Корзина (${cartQty})`, icon: '🛒' },
     ...(canModerate() ? [{ id: 'moderation', label: 'Модерация сайта', icon: '🛡️' }] : []),
-    ...(authState.canAdmin ? [{ id: 'settings', label: 'Настройки', icon: '⚙️' }] : [])
+    { id: 'settings', label: 'Оформление и настройки', icon: '🎨' },
   ];
 
   document.body.innerHTML = `<div style="display:flex;min-height:100vh">
@@ -1145,7 +1238,7 @@ function renderShell() {
           <span class="chip" style="font-size:11px">${esc(authState.label)}</span>
         </div>
         <div style="display:flex;align-items:center;gap:8px">
-          <button type="button" class="btn" style="padding:6px 10px" data-action="toggle-theme" title="Сменить тему">${appTheme === 'dark' ? '☀️' : '🌙'}</button>
+          <button type="button" class="btn" style="padding:6px 10px;font-size:12px" data-action="toggle-theme" title="Сменить стиль оформления">${{ light: '☀️ Светлая', dark: '🌙 Тёмная', tally: '📗 Tally', excel: '📊 Excel' }[appTheme] || '☀️ Светлая'}</button>
           <button type="button" class="btn btn-primary" style="font-size:12px" data-action="sync-drive">↻ Обновить</button>
           <button type="button" class="btn" style="font-size:12px;color:#EF4444" data-action="logout">Выйти</button>
         </div>
@@ -1210,11 +1303,18 @@ document.addEventListener('click', e => {
 
   if (a === 'nav') { uiState.tab = btn.dataset.tab; renderShell(); renderView(); return; }
   if (a === 'toggle-theme' || a === 'set-theme') {
-    appTheme = a === 'set-theme' ? btn.dataset.value : (appTheme === 'dark' ? 'light' : 'dark');
+    const order = ['light', 'dark', 'tally', 'excel'];
+    appTheme = a === 'set-theme' ? btn.dataset.value : order[(order.indexOf(appTheme) + 1) % order.length];
     localStorage.setItem('akyol_theme', appTheme);
-    document.documentElement.setAttribute('data-theme', appTheme);
+    applyUiPrefs();
     renderShell(); renderView(); return;
   }
+  if (a === 'ui-accent') { uiPrefs.accent = btn.dataset.value; localStorage.setItem('akyol_ui_prefs', JSON.stringify(uiPrefs)); applyUiPrefs(); renderView(); return; }
+  if (a === 'ui-border') { uiPrefs.border = btn.dataset.value; localStorage.setItem('akyol_ui_prefs', JSON.stringify(uiPrefs)); applyUiPrefs(); renderView(); return; }
+  if (a === 'ui-font') { uiPrefs.fontScale = btn.dataset.value; localStorage.setItem('akyol_ui_prefs', JSON.stringify(uiPrefs)); applyUiPrefs(); renderView(); return; }
+  if (a === 'ui-radius') { uiPrefs.radius = btn.dataset.value; localStorage.setItem('akyol_ui_prefs', JSON.stringify(uiPrefs)); applyUiPrefs(); renderView(); return; }
+  if (a === 'ui-reset') { uiPrefs = { accent: '', border: '', radius: '14', fontScale: '1' }; localStorage.setItem('akyol_ui_prefs', JSON.stringify(uiPrefs)); applyUiPrefs(); renderView(); return; }
+
   if (a === 'sync-drive') { syncFromDrive(false).catch(err => showToast(`Ошибка: ${err.message}`)); return; }
   if (a === 'logout') { localStorage.removeItem('akyol_auth_v5'); location.reload(); return; }
   if (a === 'save-drive') { localStorage.setItem('GDRIVE_FILE_ID', document.getElementById('driveIdInput').value.trim()); showToast('ID сохранён'); return; }
@@ -1250,6 +1350,17 @@ document.addEventListener('click', e => {
     navigator.clipboard.writeText(`Заказ Ak Yol Computers:\n${lines.join('\n')}\n\nИтого: ${fmt(sumTmt, 0)} TMT`);
     showToast('Заказ скопирован'); return;
   }
+  if (a === 'pc-ram-qty') { pcState.ramQty = Number(btn.dataset.value) || 1; renderView(); return; }
+  if (a === 'pc-to-quote') {
+    Object.entries(pcState.slots).forEach(([k, p]) => {
+      if (!p) return;
+      const count = k === 'ram' ? pcState.ramQty : 1;
+      for (let i = 0; i < count; i++) addToQuote(p);
+    });
+    showToast('Сборка добавлена в корзину');
+    return;
+  }
+
 });
 
 document.addEventListener('input', e => {
@@ -1260,7 +1371,7 @@ document.addEventListener('input', e => {
   if (f === 'toner-query') { pickerState.toner.query = e.target.value; renderView(); }
   if (f === 'pc-budget') {
     pcState.budgetTmt = Number(e.target.value) || 0;
-    const totalTmt = Object.values(pcState.slots).filter(Boolean).reduce((s, p) => s + calcTmt(p.price_usd || 0), 0);
+    const totalTmt = calcCurrentBuildTmt();
     const diff = pcState.budgetTmt - totalTmt;
     const lblEl = document.getElementById('pcDiffLabel');
     const valEl = document.getElementById('pcDiffVal');

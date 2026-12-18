@@ -2,6 +2,7 @@
 const DEFAULT_DRIVE_ID = '1W5RlZPMTn1DqpBlN8bBNt4TAhpRcLgqN';
 const DEFAULT_TELEMETRY_URL = 'https://google.com';
 
+
 const DB_NAME = 'akyol_pwa_db_v5';
 const STORE_NAME = 'payload_store';
 
@@ -661,16 +662,28 @@ function renderToner() {
       : emptyState('Ничего не найдено', 'Попробуйте сменить тип печати (Струйный / Лазерный) или сбросить фильтр.')}`;
 }
 
-/* === ЧАСТЬ 6A/6: ИНЖЕНЕРНАЯ СБОРКА ПК (СОКЕТЫ, TDP, МОЩНОСТЬ ВТ, КОРПУСА) === */
+/* === ЧАСТЬ 6A/6: ИНЖЕНЕРНАЯ СБОРКА ПК (СОКЕТЫ, TDP, МОЩНОСТЬ ВТ, EXCEL) === */
 const pcState = {
-  budgetTmt: 12000, profile: 'office', cpuVendor: 'all', needCase: true, needHdd: false,
+  budgetTmt: 10000, profile: 'office', cpuVendor: 'all', needCase: true, needHdd: false,
   slots: { cpu: null, cooler: null, mb: null, ram: null, gpu: null, ssd: null, hdd: null, psu: null, pc_case: null }
 };
+
+function hasIntegratedGpu(p) {
+  if (!p) return true;
+  const raw = `${p.name || ''} ${p.tally_name || ''}`.toLowerCase();
+  // AMD: встроенная графика есть только у моделей с индексом G / GE / GT (например, 5600G, 4600G, 3200G), Ryzen 7000/8000/9000 (кроме 7500F/8400F) и Athlon
+  if (/\b(amd|ryzen|athlon)\b/i.test(raw)) {
+    if (/\b\d{4}f\b/i.test(raw)) return false;
+    return /\b(ryzen\s*[357]\s*\d{4}g[et]?|ryzen\s*[579]\s*[789]\d{3}|athlon)\b/i.test(raw);
+  }
+  // Intel: без видеоядра все модели с индексом F или KF (например, i3-12100F, i5-12400F, i7-10700F, i7-14700KF)
+  return !/\b(i[3579]-?\d{4,5}k?f|245k?f|265k?f|285k?f)\b/i.test(raw);
+}
+
 
 function detectSocket(raw) {
   const m = raw.match(/\b(lga\s*1851|lga\s*1700|lga\s*1200|lga\s*1151|lga\s*1150|lga\s*1155|am5|am4|am3)\b/i);
   if (m) return m[1].replace(/\s+/g, '').toUpperCase();
-  // По чипсетам материнских плат
   if (/\b(h81|b85|h87|z87|h97|z97)\b/i.test(raw)) return 'LGA1150';
   if (/\b(h110|b150|h170|z170|b250|h270|z270|h310|b360|b365|h370|z370|z390)\b/i.test(raw)) return 'LGA1151';
   if (/\b(h410|b460|h470|z490|h510|b560|h570|z590)\b/i.test(raw)) return 'LGA1200';
@@ -678,7 +691,6 @@ function detectSocket(raw) {
   if (/\b(h810|b860|z890)\b/i.test(raw)) return 'LGA1851';
   if (/\b(a320|b350|x370|b450|x470|a520|b550|x570)\b/i.test(raw)) return 'AM4';
   if (/\b(a620|b650|x670|b840|b850|x870)\b/i.test(raw)) return 'AM5';
-  // По поколению процессоров Intel / AMD
   if (/\bi[3579]-4\d{3}\b/i.test(raw)) return 'LGA1150';
   if (/\bi[3579]-[6789]\d{3}\b/i.test(raw)) return 'LGA1151';
   if (/\bi[3579]-1[01]\d{3}\b/i.test(raw)) return 'LGA1200';
@@ -691,36 +703,39 @@ function detectSocket(raw) {
 
 function parseCpuTdp(raw) {
   const m = raw.match(/\b(\d{2,3})\s*(?:w|вт)\b/i);
-  if (m) return parseInt(m[1], 10);
-  if (/\b(i9|ryzen\s*9|14700k|13700k|12700k|285k|265k)\b/i.test(raw)) return 180;
-  if (/\b(i7|ryzen\s*7|14600k|13600k|12600k|245k)\b/i.test(raw)) return 125;
+  if (m && parseInt(m[1], 10) >= 35 && parseInt(m[1], 10) <= 300) return parseInt(m[1], 10);
+  if (/\b(i9|ryzen\s*9|14900|13900|12900|285k|7950x|7900x)\b/i.test(raw)) return 175;
+  if (/\b(14700|13700|12700|265k|7800x3d|7700x|5800x)\b/i.test(raw)) return 135;
+  if (/\b(i7|ryzen\s*7|14600k|13600k|12600k|245k)\b/i.test(raw)) return 115;
+  if (/\b(i5|ryzen\s*5)\b/i.test(raw)) return 65;
+  if (/\b(i3|ryzen\s*3|pentium|celeron|athlon)\b/i.test(raw)) return 58;
   return 65;
 }
 
 function parseGpuWatt(raw) {
-  if (/\b(4090|3090|7900\s*xtx)\b/i.test(raw)) return 420;
-  if (/\b(4080|4070\s*ti|3080|7900\s*xt|7800\s*xt)\b/i.test(raw)) return 285;
-  if (/\b(4070|3070|7700\s*xt|6700\s*xt)\b/i.test(raw)) return 210;
-  if (/\b(4060|3060|7600|6600)\b/i.test(raw)) return 150;
-  if (/\b(3050|1660|1650|1050|rx\s*6500|rx\s*6400)\b/i.test(raw)) return 90;
-  if (/\b(gt\s*1030|gt\s*730|gt\s*710|r5\s*230)\b/i.test(raw)) return 35;
-  return 130;
+  if (/\b(5090|4090|3090|7900\s*xtx)\b/i.test(raw)) return 450;
+  if (/\b(5080|4080|4070\s*ti|3080|7900\s*xt|7800\s*xt)\b/i.test(raw)) return 300;
+  if (/\b(5070|4070|3070|7700\s*xt|6700\s*xt)\b/i.test(raw)) return 220;
+  if (/\b(5060\s*ti|4060\s*ti|3060\s*ti)\b/i.test(raw)) return 180;
+  if (/\b(5060|4060|3060|7600|6600)\b/i.test(raw)) return 150;
+  if (/\b(5050|3050|1660|1650|1050|rx\s*6500|rx\s*6400)\b/i.test(raw)) return 115;
+  if (/\b(gt\s*1030|gt\s*730|gt\s*710|r5\s*230|rx\s*550)\b/i.test(raw)) return 35;
+  return 90;
 }
 
 function extractPcSpecs(p) {
   const raw = `${p.name || ''} ${p.tally_name || ''} ${JSON.stringify(p.specs || {})}`.toLowerCase();
   const ramM = raw.match(/\b(ddr5|ddr4|ddr3)\b/i);
   const wattM = raw.match(/\b(350|400|450|500|550|600|650|700|750|800|850|1000|1200)\s*(?:w|вт)\b/i);
-  const noIgpu = /\bi[3579]-\d{4,5}f\b|\bryzen\s*[579]\s*\d{4}f\b|\b245kf\b|\b265kf\b|\b285kf\b/i.test(raw);
   const vendor = /\b(amd|ryzen|athlon)\b/i.test(raw) ? 'AMD' : (/\b(intel|core|pentium|celeron)\b/i.test(raw) ? 'Intel' : '');
-  const isGamingGpu = /\b(rtx|gtx|radeon\s*rx|arc\s*a[57])\b/i.test(raw) && !/\b(gt\s*710|gt\s*730|gt\s*1030|gt\s*610)\b/i.test(raw);
+  const isGamingGpu = /\b(rtx|gtx|radeon\s*rx|arc\s*a[57])\b/i.test(raw) && !/\b(gt\s*710|gt\s*730|gt\s*1030|gt\s*610|rx\s*550)\b/i.test(raw);
   return {
     socket: detectSocket(raw),
     ram: ramM ? ramM[1].toUpperCase() : '',
     watt: wattM ? parseInt(wattM[1], 10) : 0,
     tdp: parseCpuTdp(raw),
     gpuWatt: parseGpuWatt(raw),
-    noIgpu,
+    noIgpu: !hasIntegratedGpu(p),
     vendor,
     isGamingGpu
   };
@@ -743,11 +758,22 @@ function classifyPcComponent(p) {
 }
 
 function calcPcSystemWatts(slots) {
-  let w = 45;
+  let w = 0;
   if (slots.cpu) w += extractPcSpecs(slots.cpu).tdp;
+  if (slots.mb) w += /z\d{3}|x\d{3}|b\d{3}/i.test(slots.mb.name) ? 45 : 35;
+  if (slots.ram) w += 10;
   if (slots.gpu) w += extractPcSpecs(slots.gpu).gpuWatt;
-  if (slots.hdd) w += 12;
+  if (slots.ssd) w += 6;
+  if (slots.hdd) w += 14;
+  if (slots.cooler) w += /liquid|водян/i.test(slots.cooler.name) ? 18 : 6;
+  if (slots.pc_case) w += 12;
   return w;
+}
+
+function getAllAvailableGpus() {
+  return products
+    .filter(p => classifyPcComponent(p) === 'gpu')
+    .sort((a, b) => (a.price_usd || 0) - (b.price_usd || 0));
 }
 
 function getPcSlotOptions(slotKey) {
@@ -778,52 +804,134 @@ function getPcSlotOptions(slotKey) {
 }
 
 function autoBuildPc() {
-  const maxUsd = Math.max(120, (Number(pcState.budgetTmt) || 12000) / (getRate() * 1.05));
+  const budgetLimit = Math.max(2000, Number(pcState.budgetTmt) || 10000);
+  const maxUsd = budgetLimit / (getRate() * 1.05);
   const isGaming = pcState.profile === 'gaming';
   const w = isGaming
-    ? { cpu: 0.21, cooler: 0.04, mb: 0.12, ram: 0.09, gpu: 0.35, ssd: 0.07, psu: 0.07, pc_case: 0.05 }
-    : { cpu: 0.32, cooler: 0.03, mb: 0.21, ram: 0.14, gpu: 0.00, ssd: 0.14, psu: 0.09, pc_case: 0.07 };
+    ? { cpu: 0.20, cooler: 0.03, mb: 0.12, ram: 0.08, gpu: 0.37, ssd: 0.07, psu: 0.08, pc_case: 0.05 }
+    : { cpu: 0.30, cooler: 0.03, mb: 0.20, ram: 0.14, gpu: 0.00, ssd: 0.16, psu: 0.10, pc_case: 0.07 };
 
-  const pick = (list, target) => {
+  const pick = (list, targetUsd) => {
     if (!list.length) return null;
-    const ok = list.filter(x => x.price_usd <= target);
+    const ok = list.filter(x => (x.price_usd || 0) <= targetUsd);
     return ok.length ? ok[ok.length - 1] : list[0];
   };
 
   pcState.slots = { cpu: null, cooler: null, mb: null, ram: null, gpu: null, ssd: null, hdd: null, psu: null, pc_case: null };
   const allCpus = getPcSlotOptions('cpu');
-  const validCpus = isGaming ? allCpus : allCpus.filter(c => !extractPcSpecs(c).noIgpu);
-  const cpu = pick(validCpus.length ? validCpus : allCpus, maxUsd * w.cpu);
+  const igpuCpus = allCpus.filter(hasIntegratedGpu);
+  const cpuPool = isGaming ? allCpus : (igpuCpus.length ? igpuCpus : allCpus);
+  const cpu = pick(cpuPool, maxUsd * w.cpu);
   pcState.slots.cpu = cpu;
+
   pcState.slots.cooler = pick(getPcSlotOptions('cooler'), maxUsd * w.cooler);
   pcState.slots.mb = pick(getPcSlotOptions('mb'), maxUsd * w.mb);
   pcState.slots.ram = pick(getPcSlotOptions('ram'), maxUsd * w.ram);
-  if (isGaming || (cpu && extractPcSpecs(cpu).noIgpu)) pcState.slots.gpu = pick(getPcSlotOptions('gpu'), maxUsd * (isGaming ? w.gpu : 0.22));
+
+  const allGpus = getAllAvailableGpus();
+  const gamingGpus = getPcSlotOptions('gpu');
+  if (isGaming) {
+    pcState.slots.gpu = pick(gamingGpus.length ? gamingGpus : allGpus, maxUsd * w.gpu);
+  } else if (cpu && !hasIntegratedGpu(cpu)) {
+    pcState.slots.gpu = allGpus.length ? allGpus[0] : null;
+  }
+
   pcState.slots.ssd = pick(getPcSlotOptions('ssd'), maxUsd * w.ssd);
   if (pcState.needHdd) pcState.slots.hdd = pick(getPcSlotOptions('hdd'), maxUsd * 0.06);
 
+  let usedCaseWithPsu = false;
   if (pcState.needCase) {
     const cases = getPcSlotOptions('pc_case');
-    if (!isGaming) {
+    if (!isGaming && !pcState.slots.gpu) {
       const caseWithPsu = cases.filter(c => (c.category || '').toUpperCase().includes('WITH PSU'));
-      if (caseWithPsu.length && !pcState.slots.gpu) {
+      if (caseWithPsu.length) {
         pcState.slots.pc_case = pick(caseWithPsu, maxUsd * (w.pc_case + w.psu));
-        pcState.slots.psu = null;
-        return;
+        usedCaseWithPsu = true;
       }
     }
-    pcState.slots.pc_case = pick(cases, maxUsd * w.pc_case);
+    if (!usedCaseWithPsu) pcState.slots.pc_case = pick(cases, maxUsd * w.pc_case);
   }
-  pcState.slots.psu = pick(getPcSlotOptions('psu'), maxUsd * w.psu);
+  if (!usedCaseWithPsu) pcState.slots.psu = pick(getPcSlotOptions('psu'), maxUsd * w.psu);
+
+  // Строгая подгонка вниз, если итоговая цена в TMT превышает бюджет
+  const trimOrder = isGaming
+    ? ['gpu', 'cpu', 'mb', 'ram', 'ssd', 'pc_case', 'cooler', 'psu']
+    : ['cpu', 'mb', 'ram', 'ssd', 'pc_case', 'cooler', 'psu'];
+
+  for (let pass = 0; pass < 20; pass++) {
+    const curTmt = Object.values(pcState.slots).filter(Boolean).reduce((s, p) => s + calcTmt(p.price_usd || 0), 0);
+    if (curTmt <= budgetLimit) break;
+    let reduced = false;
+    for (const key of trimOrder) {
+      const curItem = pcState.slots[key];
+      if (!curItem) continue;
+      let opts = key === 'gpu' ? allGpus : getPcSlotOptions(key);
+      if (key === 'cpu' && !isGaming && igpuCpus.length) opts = opts.filter(hasIntegratedGpu);
+      const cheaper = opts.filter(x => (x.price_usd || 0) < (curItem.price_usd || 0));
+      if (cheaper.length) {
+        pcState.slots[key] = cheaper[cheaper.length - 1];
+        if (key === 'cpu' && !hasIntegratedGpu(pcState.slots.cpu) && !pcState.slots.gpu && allGpus.length) {
+          pcState.slots.gpu = allGpus[0];
+        }
+        reduced = true;
+        break;
+      }
+    }
+    if (!reduced) break;
+  }
 }
-/* === ЧАСТЬ 6B/6: ИНТЕРФЕЙС СБОРКИ ПК, ЭКРАНЫ, ОБОЛОЧКА И ЗАПУСК === */
+
+function exportPcToExcel() {
+  const slotNames = {
+    cpu: 'Процессор (CPU)', cooler: 'Охлаждение CPU', mb: 'Материнская плата',
+    ram: 'Оперативная память', gpu: 'Видеокарта', ssd: 'Накопитель SSD',
+    hdd: 'Жёсткий диск HDD', psu: 'Блок питания', pc_case: 'Корпус ПК'
+  };
+  const rows = [['№', 'Компонент', 'Артикул Tally', 'Наименование в Tally', 'Наименование на сайте', 'Кол-во', 'Цена TMT', 'Цена USD']];
+  let idx = 1;
+  let sumTmt = 0;
+  let sumUsd = 0;
+
+  Object.entries(pcState.slots).forEach(([key, p]) => {
+    if (!p) return;
+    const tmt = calcTmt(p.price_usd || 0);
+    const usd = Number(p.price_usd || 0);
+    sumTmt += tmt;
+    sumUsd += usd;
+    rows.push([
+      idx++,
+      slotNames[key] || key,
+      p.sku || '',
+      p.tally_name || p.name || '',
+      p.name || '',
+      1,
+      tmt,
+      usd.toFixed(2).replace('.', ',')
+    ]);
+  });
+
+  rows.push(['', '', '', 'ИТОГО ПО СБОРКЕ:', '', '', sumTmt, sumUsd.toFixed(2).replace('.', ',')]);
+  const csvContent = '\uFEFF' + rows.map(r => r.map(cell => `"${String(cell).replace(/"/g, '""')}"`).join(';')).join('\r\n');
+  const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `Sborka_PC_${sumTmt}_TMT.csv`;
+  a.click();
+  URL.revokeObjectURL(a.href);
+  showToast('Файл сметы для Excel скачан');
+}
+
 function renderPcBuilder() {
+  if (pcState.slots.cpu && !hasIntegratedGpu(pcState.slots.cpu) && !pcState.slots.gpu) {
+    const gpus = getAllAvailableGpus();
+    if (gpus.length) pcState.slots.gpu = gpus[0];
+  }
   const chosen = Object.values(pcState.slots).filter(Boolean);
   const totalUsd = chosen.reduce((s, p) => s + (p.price_usd || 0), 0);
   const totalTmt = chosen.reduce((s, p) => s + calcTmt(p.price_usd || 0), 0);
   const diffTmt = (Number(pcState.budgetTmt) || 0) - totalTmt;
   const sysWatts = calcPcSystemWatts(pcState.slots);
-  const recPsu = Math.ceil((sysWatts * 1.25) / 50) * 50;
+  const recPsu = Math.max(350, Math.ceil((sysWatts * 1.25) / 50) * 50);
   const caseHasPsu = pcState.slots.pc_case && (pcState.slots.pc_case.category || '').toUpperCase().includes('WITH PSU');
 
   const slotDefs = [
@@ -845,7 +953,6 @@ function renderPcBuilder() {
   const psuS = pcState.slots.psu ? extractPcSpecs(pcState.slots.psu) : null;
   if (cpuS?.socket && mbS?.socket && cpuS.socket !== mbS.socket) issues.push(`Несовместимый сокет: CPU (${cpuS.socket}) ≠ Плата (${mbS.socket})`);
   if (mbS?.ram && ramS?.ram && mbS.ram !== ramS.ram) issues.push(`Несовместимая ОЗУ: Плата (${mbS.ram}) ≠ Память (${ramS.ram})`);
-  if (cpuS?.noIgpu && !pcState.slots.gpu) issues.push('Процессор без встроенной графики (F) — добавьте видеокарту');
   if (!caseHasPsu && psuS?.watt > 0 && psuS.watt < recPsu) issues.push(`Слабый БП (${psuS.watt}W) — для системы ${sysWatts}W нужен БП от ${recPsu}W`);
 
   return `${titleBlock('Инженерная сборка ПК', 'Совместимость по сокету, TDP, мощности БП и профилю использования')}
@@ -876,7 +983,7 @@ function renderPcBuilder() {
       <div class="card panel" style="display:flex;flex-direction:column;gap:10px">
         ${slotDefs.map(s => {
           const cur = pcState.slots[s.key];
-          const opts = getPcSlotOptions(s.key);
+          const opts = s.key === 'gpu' ? getAllAvailableGpus() : getPcSlotOptions(s.key);
           const merged = cur && !opts.some(x => x.id === cur.id) ? [cur, ...opts] : opts;
           return `<div style="padding:10px;border:1px solid var(--border);border-radius:10px;background:var(--chip-bg)">
             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
@@ -901,14 +1008,16 @@ function renderPcBuilder() {
         <div style="border-top:1px solid var(--border);margin:10px 0;padding-top:10px">
           <div style="display:flex;justify-content:space-between;font-size:19px;color:var(--primary);font-weight:800"><span>Итого TMT:</span><span>${fmt(totalTmt, 0)} TMT</span></div>
           <div class="muted" style="display:flex;justify-content:space-between;font-size:13px;margin:4px 0"><span>В долларах (курс ${getRate()}):</span><strong>$${fmt(totalUsd)}</strong></div>
-          <div style="display:flex;justify-content:space-between;font-size:13px;color:${diffTmt >= 0 ? '#10B981' : '#EF4444'};margin-bottom:14px"><span>${diffTmt >= 0 ? 'Остаток бюджета:' : 'Превышение:'}</span><strong>${fmt(Math.abs(diffTmt), 0)} TMT</strong></div>
+          <div style="display:flex;justify-content:space-between;font-size:13px;color:${diffTmt >= 0 ? '#10B981' : '#EF4444'};margin-bottom:14px"><span id="pcDiffLabel">${diffTmt >= 0 ? 'Остаток бюджета:' : 'Превышение:'}</span><strong id="pcDiffVal">${fmt(Math.abs(diffTmt), 0)} TMT</strong></div>
           <button type="button" class="btn btn-primary" style="width:100%;padding:11px" data-action="pc-to-quote" ${chosen.length ? '' : 'disabled'}>🛒 Добавить сборку в корзину</button>
+          <button type="button" class="btn" style="width:100%;padding:10px;margin-top:8px" data-action="pc-excel" ${chosen.length ? '' : 'disabled'}>📊 Скачать итог в Excel (Tally)</button>
         </div>
       </div>
     </div>`;
 }
 
 let whTab = 'S1EFO';
+
 function renderWarehouses() {
   const tabs = ['S1EFO', 'S2BLDL', 'S3MAG', 'S4 SECOND FLOOR', 'S NEW PRIHOD', 'Z STORE B/U', 'REALIZATION'];
   const list = products.filter(p => whTab === 'REALIZATION' ? p.realization : ((p.stocks || {})[whTab] || 0) > 0);
@@ -1133,6 +1242,7 @@ document.addEventListener('click', e => {
   if (a === 'q-inc') { quoteCart[btn.dataset.idx].qty += 1; localStorage.setItem('akyol_cart_v5', JSON.stringify(quoteCart)); renderShell(); renderView(); return; }
   if (a === 'q-dec') { const i = btn.dataset.idx; if (quoteCart[i].qty > 1) quoteCart[i].qty -= 1; else quoteCart.splice(i, 1); localStorage.setItem('akyol_cart_v5', JSON.stringify(quoteCart)); renderShell(); renderView(); return; }
   if (a === 'q-del') { quoteCart.splice(btn.dataset.idx, 1); localStorage.setItem('akyol_cart_v5', JSON.stringify(quoteCart)); renderShell(); renderView(); return; }
+  if (a === 'pc-excel') { exportPcToExcel(); return; }
   if (a === 'q-clear') { quoteCart = []; localStorage.setItem('akyol_cart_v5', '[]'); renderShell(); renderView(); return; }
   if (a === 'q-copy') {
     const lines = quoteCart.map((x, i) => `${i + 1}. ${x.name} (${x.qty} шт.) — ${fmt(calcTmt(x.price_usd) * x.qty, 0)} TMT`);
@@ -1148,7 +1258,20 @@ document.addEventListener('input', e => {
   if (f === 'cat-query') { uiState.query = e.target.value; uiState.limit = 48; renderView(); }
   if (f === 'lp-query') { pickerState.laptop.query = e.target.value; renderView(); }
   if (f === 'toner-query') { pickerState.toner.query = e.target.value; renderView(); }
-  if (f === 'pc-budget') { pcState.budgetTmt = Number(e.target.value) || 0; }
+  if (f === 'pc-budget') {
+    pcState.budgetTmt = Number(e.target.value) || 0;
+    const totalTmt = Object.values(pcState.slots).filter(Boolean).reduce((s, p) => s + calcTmt(p.price_usd || 0), 0);
+    const diff = pcState.budgetTmt - totalTmt;
+    const lblEl = document.getElementById('pcDiffLabel');
+    const valEl = document.getElementById('pcDiffVal');
+    if (lblEl && valEl) {
+      lblEl.textContent = diff >= 0 ? 'Остаток бюджета:' : 'Превышение:';
+      valEl.textContent = `${fmt(Math.abs(diff), 0)} TMT`;
+      lblEl.parentElement.style.color = diff >= 0 ? '#10B981' : '#EF4444';
+    }
+    return;
+  }
+
 });
 
 document.addEventListener('change', e => {
@@ -1167,11 +1290,23 @@ document.addEventListener('change', e => {
   if (f === 'lp-pin') { pickerState.laptop.pin = e.target.value; renderView(); }
   if (f === 'pc-need-case') { pcState.needCase = e.target.checked; if (!pcState.needCase) pcState.slots.pc_case = null; renderView(); }
   if (f === 'pc-need-hdd') { pcState.needHdd = e.target.checked; if (!pcState.needHdd) pcState.slots.hdd = null; renderView(); }
-  if (f === 'pc-select-slot') {
-    const slotKey = e.target.dataset.slot;
-    pcState.slots[slotKey] = products.find(x => x.id === e.target.value) || null;
-    renderView();
+if (f === 'pc-select-slot') {
+  const slotKey = e.target.dataset.slot;
+  const picked = products.find(x => x.id === e.target.value) || null;
+  pcState.slots[slotKey] = picked;
+  if (slotKey === 'cpu' && picked && pcState.slots.mb) {
+    const cS = extractPcSpecs(picked).socket;
+    const mS = extractPcSpecs(pcState.slots.mb).socket;
+    if (cS && mS && cS !== mS) pcState.slots.mb = null;
   }
+  if (slotKey === 'mb' && picked && pcState.slots.ram) {
+    const mR = extractPcSpecs(picked).ram;
+    const rR = extractPcSpecs(pcState.slots.ram).ram;
+    if (mR && rR && mR !== rR) pcState.slots.ram = null;
+  }
+  renderView();
+}
+
 });
 
 (async function bootstrap() {

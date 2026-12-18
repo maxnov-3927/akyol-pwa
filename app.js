@@ -1,0 +1,1194 @@
+/* === AK YOL COMPUTERS — PWA CLIENT (ЧАСТЬ 1/6) === */
+const DEFAULT_DRIVE_ID = '1W5RlZPMTn1DqpBlN8bBNt4TAhpRcLgqN';
+const DEFAULT_TELEMETRY_URL = 'https://google.com';
+
+const DB_NAME = 'akyol_pwa_db_v5';
+const STORE_NAME = 'payload_store';
+
+const ROLES = {
+  '280401': { id: 'seller', label: 'Продавец', canWarehouses: false, canContacts: false, canMod: false, canAdmin: false },
+  'oper280401': { id: 'operator', label: 'Оператор', canWarehouses: true, canContacts: true, canMod: false, canAdmin: false },
+  '3927': { id: 'admin', label: 'Администратор / Модератор', canWarehouses: true, canContacts: true, canMod: true, canAdmin: true }
+};
+
+const SYNONYMS = {
+  'озу': 'ram', 'оперативка': 'ram', 'память': 'ram',
+  'видяха': 'vga', 'видеокарта': 'vga', 'gpu': 'vga',
+  'бп': 'power supply', 'блок питания': 'power supply', 'psu': 'power supply',
+  'клава': 'keyboard', 'клавиатура': 'keyboard',
+  'мышка': 'mouse', 'мышь': 'mouse',
+  'моник': 'monitor', 'монитор': 'monitor', 'lcd': 'monitor',
+  'ноут': 'notebook', 'ноутбук': 'notebook', 'laptop': 'notebook',
+  'проц': 'cpu', 'процессор': 'cpu',
+  'мать': 'motherboard', 'материнка': 'motherboard',
+  'зарядка': 'adapter', 'зу': 'adapter'
+};
+
+let dbMeta = { generated_at: '', currency: { store: 18.2 }, warehouses: ['S1EFO', 'S2BLDL', 'S3MAG', 'S4 SECOND FLOOR'] };
+let products = [];
+let contacts = [];
+let modErrors = [];
+let quoteCart = JSON.parse(localStorage.getItem('akyol_cart_v5') || '[]');
+let authState = JSON.parse(localStorage.getItem('akyol_auth_v5') || 'null');
+let viewMode = localStorage.getItem('akyol_view_mode') || 'seller';
+let appTheme = localStorage.getItem('akyol_theme') || 'light';
+document.documentElement.setAttribute('data-theme', appTheme);
+
+const uiState = {
+  tab: 'catalog',
+  query: '',
+  category: 'all',
+  warehouse: 'all',
+  stockFilter: 'all',
+  sortBy: 'tally',
+  limit: 48
+};
+
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const escapeAttr = s => esc(s).replace(/`/g, '&#96;');
+const fmt = (n, dec = 2) => {
+  const num = Number(n) || 0;
+  return num.toLocaleString('ru-RU', { minimumFractionDigits: Number.isInteger(num) ? 0 : dec, maximumFractionDigits: dec });
+};
+const getRate = () => Number(localStorage.getItem('STORE_RATE') || dbMeta.currency?.store || 18.2);
+const calcTmt = usd => {
+  const u = Number(usd) || 0;
+  if (u <= 0) return 0;
+  const raw = u * getRate() * 1.05;
+  return u >= 0.5 ? Math.ceil((raw - 1e-6) / 5) * 5 : Math.ceil(raw - 1e-6);
+};
+
+function searchExpanded(q) {
+  let clean = String(q || '').toLowerCase().trim();
+  if (!clean) return [];
+  Object.entries(SYNONYMS).forEach(([ru, en]) => { if (clean.includes(ru)) clean += ' ' + en; });
+  return [...new Set(clean.split(/[\s,;/]+/).filter(Boolean))];
+}
+
+function productText(p) {
+  return `${p.sku || ''} ${p.name || ''} ${p.tally_name || ''} ${p.category || ''} ${p.short || ''} ${p.brand || ''} ${p.model || ''}`.toLowerCase();
+}
+
+function showToast(msg) {
+  let el = document.getElementById('appToast');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'appToast';
+    el.style.cssText = 'position:fixed;bottom:74px;right:20px;background:#0F172A;color:#fff;padding:10px 16px;border-radius:10px;font-size:13px;font-weight:600;z-index:9999;box-shadow:0 10px 25px rgba(0,0,0,.35);transition:opacity .2s';
+    document.body.appendChild(el);
+  }
+  el.textContent = msg;
+  el.style.opacity = '1';
+  clearTimeout(el._t);
+  el._t = setTimeout(() => { el.style.opacity = '0'; }, 2600);
+}
+
+function reportUserActivity(eventType) {
+  const url = (localStorage.getItem('TELEMETRY_URL') || DEFAULT_TELEMETRY_URL).trim();
+  if (!url || !authState) return;
+  const isMobile = /Android|iPhone|iPad/i.test(navigator.userAgent);
+  fetch(url, {
+    method: 'POST',
+    mode: 'no-cors',
+    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+    body: JSON.stringify({
+      time: new Date().toLocaleString('ru-RU'),
+      event: eventType,
+      name: authState.name || 'Без имени',
+      role: authState.label || '',
+      device: isMobile ? 'Телефон (Mobile)' : 'ПК (Desktop)',
+      ua: navigator.userAgent.slice(0, 90)
+    })
+  }).catch(() => {});
+}
+
+function openIdb() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(DB_NAME, 1);
+    req.onupgradeneeded = () => req.result.createObjectStore(STORE_NAME);
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function saveDbToCache(payload) {
+  const db = await openIdb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, 'readwrite');
+    tx.objectStore(STORE_NAME).put(payload, 'main_db');
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+async function loadCachedDatabase() {
+  try {
+    const db = await openIdb();
+    const payload = await new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readonly');
+      const req = tx.objectStore(STORE_NAME).get('main_db');
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    if (payload && Array.isArray(payload.products)) applyDatabase(payload, 'офлайн-кэш');
+  } catch (e) { console.warn('IDB error', e); }
+}
+
+function applyDatabase(payload, sourceLabel) {
+  dbMeta = {
+    generated_at: payload.generated_at || '',
+    currency: payload.currency || { store: 18.2 },
+    warehouses: payload.warehouses || ['S1EFO', 'S2BLDL', 'S3MAG', 'S4 SECOND FLOOR']
+  };
+  products = Array.isArray(payload.products) ? payload.products : [];
+  contacts = Array.isArray(payload.contacts) ? payload.contacts : [];
+  modErrors = Array.isArray(payload.errors) ? payload.errors : [];
+  const badge = document.getElementById('dbStatusText');
+  if (badge) badge.textContent = `${fmt(products.length, 0)} товаров · ${sourceLabel}`;
+}
+/* === ЧАСТЬ 2/6: СИНХРОНИЗАЦИЯ, ЭКРАН ВХОДА, КАРТОЧКА И МОДАЛЬНОЕ ОКНО === */
+async function decodeSmartResponse(response) {
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  const buf = await response.arrayBuffer();
+  const bytes = new Uint8Array(buf);
+  if (bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) {
+    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+    return new Response(stream).json();
+  }
+  const text = new TextDecoder('utf-8').decode(bytes);
+  if (text.trim().startsWith('<')) throw new Error('Сервер вернул HTML вместо базы');
+  return JSON.parse(text);
+}
+
+async function syncFromDrive(silent = false) {
+  const fileId = (localStorage.getItem('GDRIVE_FILE_ID') || DEFAULT_DRIVE_ID).trim();
+  const sources = [
+    `./api/drive?id=${encodeURIComponent(fileId)}`,
+    `./mobile_stock.json.gz?t=${Date.now()}`
+  ];
+
+  if (!silent) showToast('Обновление базы...');
+  let lastErr = null;
+  for (const url of sources) {
+    try {
+      const resp = await fetch(url, { cache: 'no-store' });
+      const payload = await decodeSmartResponse(resp);
+      await saveDbToCache(payload);
+      applyDatabase(payload, 'облако / сервер');
+      renderView();
+      if (!silent) showToast(`База обновлена: ${products.length} товаров`);
+      return;
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  if (!silent) throw lastErr || new Error('Не удалось загрузить базу');
+}
+
+async function importManualFile(file) {
+  if (!file) return;
+  const buf = await file.arrayBuffer();
+  const bytes = new Uint8Array(buf);
+  const payload = (bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b)
+    ? await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))).json()
+    : JSON.parse(new TextDecoder('utf-8').decode(bytes));
+  await saveDbToCache(payload);
+  applyDatabase(payload, 'файл с устройства');
+  renderView();
+  showToast(`Импортировано ${products.length} товаров`);
+}
+
+function canModerate() {
+  return Boolean(authState && authState.canMod && viewMode === 'moderator');
+}
+
+function renderLoginScreen() {
+  document.body.innerHTML = `
+    <div style="min-height:100vh;display:flex;align-items:center;justify-content:center;padding:16px">
+      <div class="card panel fade-in" style="width:100%;max-width:400px;padding:28px">
+        <div style="display:flex;align-items:center;gap:12px;margin-bottom:20px">
+          <div style="width:44px;height:44px;border-radius:12px;background:var(--primary);color:#fff;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:16px">AK</div>
+          <div><div style="font-weight:800;font-size:18px">Ak Yol Computers</div><div class="muted" style="font-size:12px">Вход в рабочую систему</div></div>
+        </div>
+        <div style="margin-bottom:12px"><label class="field-label">Ваше имя</label><input id="loginNameInput" class="field" placeholder="Например: Аман"></div>
+        <div style="margin-bottom:16px"><label class="field-label">Код доступа</label><input id="loginCodeInput" class="field" type="password" placeholder="Введите ваш пароль"></div>
+        <button id="loginSubmitBtn" class="btn btn-primary" style="width:100%;padding:11px">Войти</button>
+      </div>
+    </div>`;
+  document.getElementById('loginSubmitBtn').onclick = () => {
+    const code = document.getElementById('loginCodeInput').value.trim();
+    const roleObj = ROLES[code];
+    if (!roleObj) { showToast('Неверный код доступа'); return; }
+    const name = document.getElementById('loginNameInput').value.trim() || roleObj.label;
+    authState = { ...roleObj, name };
+    viewMode = roleObj.canMod ? 'moderator' : 'seller';
+    localStorage.setItem('akyol_auth_v5', JSON.stringify(authState));
+    localStorage.setItem('akyol_view_mode', viewMode);
+    reportUserActivity('Регистрация / Вход');
+    setTimeout(() => location.reload(), 250);
+  };
+}
+
+function titleBlock(title, sub) {
+  return `<div class="fade-in" style="margin-bottom:14px"><h1 style="margin:0;font-size:20px;font-weight:800">${esc(title)}</h1><div class="muted" style="font-size:13px;margin-top:2px">${esc(sub)}</div></div>`;
+}
+
+function emptyState(title, sub) {
+  return `<div class="card panel fade-in" style="text-align:center;padding:36px 16px"><div style="font-weight:700;font-size:15px">${esc(title)}</div><div class="muted" style="font-size:13px;margin-top:4px">${esc(sub)}</div></div>`;
+}
+
+function productCard(p) {
+  const tmt = calcTmt(p.price_usd);
+  const st = p.stocks || {};
+  const whLine = ['S1EFO', 'S2BLDL', 'S3MAG', 'S4 SECOND FLOOR']
+    .map(w => `<span style="color:${(st[w] || 0) > 0 ? '#10B981' : 'var(--muted)'}">${w.replace(' SECOND FLOOR', '')}: <b>${st[w] || 0}</b></span>`).join(' · ');
+
+  const badges = [];
+  if (p.used) badges.push('<span style="background:#FEF3C7;color:#B45309;padding:2px 6px;border-radius:5px;font-size:10px;font-weight:700">Б/У</span>');
+  if (p.incoming) badges.push('<span style="background:#DBEAFE;color:#1D4ED8;padding:2px 6px;border-radius:5px;font-size:10px;font-weight:700">Приход</span>');
+  if (p.realization) badges.push('<span style="background:#F3E8FF;color:#7E22CE;padding:2px 6px;border-radius:5px;font-size:10px;font-weight:700">Реализация</span>');
+
+  const specChips = Object.entries(p.specs || {}).slice(0, 3)
+    .map(([, v]) => `<span class="chip">${esc(v)}</span>`).join(' ');
+
+  return `<div class="card fade-in" style="padding:12px;display:flex;flex-direction:column;justify-content:space-between;gap:8px">
+    <div>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:6px">
+        <div style="display:flex;gap:4px;flex-wrap:wrap">${badges.join('') || `<span class="chip" style="font-size:10px">${esc(p.category || '')}</span>`}</div>
+        <span class="muted" style="font-size:11px;font-family:monospace">${esc(p.sku)}</span>
+      </div>
+      <div style="display:flex;gap:10px;align-items:flex-start">
+        ${p.image ? `<img src="${escapeAttr(p.image)}" loading="lazy" onerror="this.style.display='none'" style="width:54px;height:54px;object-fit:contain;border-radius:8px;border:1px solid var(--border);background:#fff;padding:2px;flex-shrink:0">` : ''}
+        <div style="min-width:0">
+          <div style="font-weight:700;font-size:13px;line-height:1.3;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden">${esc(p.name)}</div>
+          <div class="muted" style="font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:3px">${esc(p.short || p.tally_name || '')}</div>
+        </div>
+      </div>
+      ${specChips ? `<div style="display:flex;gap:4px;flex-wrap:wrap;margin-top:8px">${specChips}</div>` : ''}
+    </div>
+    <div>
+      <div style="font-size:11px;padding:5px 0;border-top:1px solid var(--border);border-bottom:1px solid var(--border);margin-bottom:8px">${whLine}</div>
+      <div style="display:flex;justify-content:space-between;align-items:flex-end;gap:6px">
+        <div>
+          <div style="font-weight:800;font-size:16px;color:var(--primary)">${fmt(tmt, 0)} TMT</div>
+          <div class="muted" style="font-size:11px;font-weight:600">$${fmt(p.price_usd)}</div>
+        </div>
+        <div style="display:flex;gap:4px">
+          <button type="button" class="btn" style="padding:5px 8px;font-size:11px" data-action="copy-client" data-id="${escapeAttr(p.id)}" title="Скопировать для клиента">📋</button>
+          <button type="button" class="btn" style="padding:5px 9px;font-size:12px" data-action="add-quote" data-id="${escapeAttr(p.id)}">В корзину</button>
+          <button type="button" class="btn btn-primary" style="padding:5px 9px;font-size:12px" data-action="open-modal" data-id="${escapeAttr(p.id)}">Подробнее</button>
+        </div>
+      </div>
+    </div>
+  </div>`;
+}
+/* === ЧАСТЬ 3/6: МОДАЛЬНОЕ ОКНО, СТРОГИЙ КАТАЛОГ И КАТЕГОРИИ TALLY === */
+function openProductModal(id, activeTab = 'overview') {
+  const p = products.find(x => x.id === id);
+  if (!p) return;
+  const tmt = calcTmt(p.price_usd);
+  const specsEntries = Object.entries(p.specs || {});
+  const allStocks = Object.entries(p.stocks || {});
+
+  let tabBody = '';
+  if (activeTab === 'overview') {
+    tabBody = `<div style="font-size:13px;line-height:1.55;white-space:pre-line;max-height:300px;overflow-y:auto;padding-right:4px">
+        ${p.short ? `<div style="font-weight:600;margin-bottom:8px">${esc(p.short)}</div>` : ''}
+        ${esc(p.review || p.description || p.tally_name || 'Описание отсутствует')}
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:14px">
+        <button type="button" class="btn btn-primary" data-action="copy-client" data-id="${escapeAttr(p.id)}">📋 Скопировать для клиента</button>
+        <button type="button" class="btn" data-action="add-quote" data-id="${escapeAttr(p.id)}">🛒 Добавить в корзину</button>
+      </div>`;
+  } else if (activeTab === 'specs') {
+    tabBody = specsEntries.length
+      ? `<div style="max-height:320px;overflow-y:auto;border:1px solid var(--border);border-radius:8px"><table style="width:100%;border-collapse:collapse;font-size:13px">
+          ${specsEntries.map(([k, v]) => `<tr style="border-bottom:1px solid var(--border)"><td class="muted" style="padding:7px 10px;width:45%">${esc(k)}</td><td style="padding:7px 10px;font-weight:600">${esc(v)}</td></tr>`).join('')}
+        </table></div>`
+      : '<div class="muted" style="font-size:13px">Дополнительные характеристики не заполнены.</div>';
+  } else {
+    tabBody = `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px;margin-bottom:12px">
+        ${allStocks.length ? allStocks.map(([w, q]) => `<div class="chip" style="display:flex;justify-content:space-between;padding:7px 10px;font-size:13px"><span>${esc(w)}</span><strong>${q} шт.</strong></div>`).join('') : '<div class="muted" style="font-size:13px">Нет остатков на складах</div>'}
+      </div>
+      ${canModerate() && p.purchase_usd > 0 ? `<div style="padding:8px 10px;background:#FEF2F2;border-radius:7px;color:#B91C1C;font-size:13px;margin-bottom:12px">Закупочная цена (Tally): <strong>$${fmt(p.purchase_usd)}</strong></div>` : ''}
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        ${p.url ? `<a href="${escapeAttr(p.url)}" target="_blank" class="btn btn-primary" style="text-decoration:none">🌐 Открыть на сайте</a> <button type="button" class="btn" data-action="copy-url" data-url="${escapeAttr(p.url)}">🔗 Скопировать ссылку</button>` : '<span class="muted" style="font-size:12px">Товар не опубликован на сайте</span>'}
+      </div>`;
+  }
+
+  let modal = document.getElementById('prodModalOverlay');
+  if (!modal) {
+    modal = document.createElement('div');
+    modal.id = 'prodModalOverlay';
+    modal.style.cssText = 'position:fixed;inset:0;background:rgba(15,23,42,.6);display:flex;align-items:center;justify-content:center;padding:16px;z-index:9000';
+    document.body.appendChild(modal);
+  }
+  modal.style.display = 'flex';
+  modal.innerHTML = `<div class="card panel fade-in" style="width:100%;max-width:680px;max-height:90vh;overflow-y:auto;padding:20px;position:relative">
+    <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;margin-bottom:12px">
+      <div>
+        <div class="muted" style="font-size:11px">${esc(p.category)} · Артикул: <strong>${esc(p.sku)}</strong></div>
+        <h2 style="margin:4px 0 0;font-size:17px;font-weight:800">${esc(p.name)}</h2>
+      </div>
+      <button type="button" id="closeProdModalBtn" class="btn" style="padding:6px 10px">✕</button>
+    </div>
+    <div class="chip" style="display:flex;gap:14px;align-items:center;padding:10px;border-radius:10px;margin-bottom:14px">
+      ${p.image ? `<img src="${escapeAttr(p.image)}" onerror="this.style.display='none'" style="width:68px;height:68px;object-fit:contain;border-radius:8px;background:#fff;padding:4px">` : ''}
+      <div>
+        <div style="font-size:20px;font-weight:800;color:var(--primary)">${fmt(tmt, 0)} TMT</div>
+        <div class="muted" style="font-size:13px;font-weight:700">$${fmt(p.price_usd)} (курс ${getRate()})</div>
+      </div>
+    </div>
+    <div class="btn-group" style="margin-bottom:14px">
+      <button type="button" data-action="modal-tab" data-id="${escapeAttr(p.id)}" data-tab="overview" class="${activeTab === 'overview' ? 'selected' : ''}">Обзор</button>
+      <button type="button" data-action="modal-tab" data-id="${escapeAttr(p.id)}" data-tab="specs" class="${activeTab === 'specs' ? 'selected' : ''}">Характеристики (${specsEntries.length})</button>
+      <button type="button" data-action="modal-tab" data-id="${escapeAttr(p.id)}" data-tab="stocks" class="${activeTab === 'stocks' ? 'selected' : ''}">Склады и Сайт</button>
+    </div>
+    ${tabBody}
+  </div>`;
+  document.getElementById('closeProdModalBtn').onclick = () => { modal.style.display = 'none'; };
+  modal.onclick = e => { if (e.target === modal) modal.style.display = 'none'; };
+}
+
+function getFilteredCatalog() {
+  const tokens = searchExpanded(uiState.query);
+  const list = products.filter(p => {
+    if (uiState.category !== 'all' && p.category !== uiState.category) return false;
+    if (uiState.warehouse !== 'all' && !((p.stocks || {})[uiState.warehouse] > 0)) return false;
+    if (uiState.stockFilter === 'instock' && !((p.total_stock || 0) > 0)) return false;
+    if (uiState.stockFilter === 'used' && !p.used) return false;
+    if (uiState.stockFilter === 'incoming' && !p.incoming) return false;
+    if (uiState.stockFilter === 'realization' && !p.realization) return false;
+    if (tokens.length && !tokens.every(t => productText(p).includes(t))) return false;
+    return true;
+  });
+
+  if (uiState.sortBy === 'price_desc') {
+    list.sort((a, b) => (b.price_usd || 0) - (a.price_usd || 0));
+  } else if (uiState.sortBy === 'price_asc') {
+    list.sort((a, b) => ((a.price_usd || 0) <= 0) - ((b.price_usd || 0) <= 0) || (a.price_usd || 0) - (b.price_usd || 0));
+  } else {
+    list.sort((a, b) => {
+      const catA = (a.category || 'ZZZ').toLowerCase();
+      const catB = (b.category || 'ZZZ').toLowerCase();
+      if (catA !== catB) return catA.localeCompare(catB);
+      const zA = (a.price_usd || 0) <= 0;
+      const zB = (b.price_usd || 0) <= 0;
+      if (zA !== zB) return zA ? 1 : -1;
+      if ((a.price_usd || 0) !== (b.price_usd || 0)) return (a.price_usd || 0) - (b.price_usd || 0);
+      return (a.name || '').localeCompare(b.name || '');
+    });
+  }
+  return list;
+}
+
+function renderCatalog() {
+  const list = getFilteredCatalog();
+  const mainCnt = products.filter(p => (p.total_stock || 0) > 0 && !p.used).length;
+  const usedCnt = products.filter(p => p.used).length;
+  const incCnt = products.filter(p => p.incoming).length;
+  const realCnt = products.filter(p => p.realization).length;
+  const cats = [...new Set(products.map(p => p.category).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+
+  return `${titleBlock('Каталог и поиск', 'Строгая сортировка по группам Tally (A1–L72) и возрастанию цены')}
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px;margin-bottom:14px">
+      <div class="card" data-action="quick-filter" data-value="instock" style="padding:12px;cursor:pointer;border-color:${uiState.stockFilter === 'instock' ? 'var(--primary)' : 'var(--border)'}"><div class="muted" style="font-size:12px">В наличии</div><div style="font-size:20px;font-weight:800">${fmt(mainCnt, 0)}</div></div>
+      <div class="card" data-action="quick-filter" data-value="used" style="padding:12px;cursor:pointer;border-color:${uiState.stockFilter === 'used' ? 'var(--primary)' : 'var(--border)'}"><div class="muted" style="font-size:12px">Б/У товары</div><div style="font-size:20px;font-weight:800;color:#D97706">${fmt(usedCnt, 0)}</div></div>
+      <div class="card" data-action="quick-filter" data-value="incoming" style="padding:12px;cursor:pointer;border-color:${uiState.stockFilter === 'incoming' ? 'var(--primary)' : 'var(--border)'}"><div class="muted" style="font-size:12px">Новый приход</div><div style="font-size:20px;font-weight:800;color:var(--primary)">${fmt(incCnt, 0)}</div></div>
+      <div class="card" data-action="quick-filter" data-value="realization" style="padding:12px;cursor:pointer;border-color:${uiState.stockFilter === 'realization' ? 'var(--primary)' : 'var(--border)'}"><div class="muted" style="font-size:12px">На реализации</div><div style="font-size:20px;font-weight:800;color:#9333EA">${fmt(realCnt, 0)}</div></div>
+    </div>
+    <div class="card panel" style="margin-bottom:14px">
+      <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
+        <input class="field" data-field="cat-query" value="${escapeAttr(uiState.query)}" placeholder="Поиск по названию, артикулу, синонимам (озу, бп, видяха)..." style="flex:1;min-width:220px">
+        <select class="field" data-field="cat-select" style="width:auto;min-width:210px">
+          <option value="all">Все группы Tally (${cats.length})</option>
+          ${cats.map(c => `<option value="${escapeAttr(c)}" ${uiState.category === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}
+        </select>
+        <select class="field" data-field="wh-select" style="width:auto;min-width:140px">
+          <option value="all">Все склады</option>
+          ${dbMeta.warehouses.map(w => `<option value="${escapeAttr(w)}" ${uiState.warehouse === w ? 'selected' : ''}>${esc(w)}</option>`).join('')}
+        </select>
+        <select class="field" data-field="sort-select" style="width:auto">
+          <option value="tally" ${uiState.sortBy === 'tally' ? 'selected' : ''}>По Tally (A1→L72) + цена ↑</option>
+          <option value="price_asc" ${uiState.sortBy === 'price_asc' ? 'selected' : ''}>Сначала дешевле (все)</option>
+          <option value="price_desc" ${uiState.sortBy === 'price_desc' ? 'selected' : ''}>Сначала дороже (все)</option>
+        </select>
+        <button type="button" class="btn" data-action="reset-filters">Сбросить</button>
+      </div>
+    </div>
+    <div class="muted" style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;font-size:13px">
+      <span>Найдено: <strong>${fmt(list.length, 0)}</strong> позиций</span>
+      ${uiState.category !== 'all' ? `<span style="color:var(--primary);font-weight:600">Группа Tally: ${esc(uiState.category)}</span>` : ''}
+    </div>
+    ${list.length ? `<div class="product-grid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:12px">${list.slice(0, uiState.limit).map(productCard).join('')}</div>
+      ${list.length > uiState.limit ? `<div style="text-align:center;margin-top:16px"><button type="button" class="btn" data-action="load-more">Показать ещё (${list.length - uiState.limit})</button></div>` : ''}`
+      : emptyState('Товары не найдены', 'Попробуйте изменить запрос или нажать «Сбросить».')}`;
+}
+
+function renderCategories() {
+  const map = new Map();
+  products.forEach(p => {
+    const c = p.category || 'Прочее';
+    const cur = map.get(c) || { total: 0, inStock: 0 };
+    cur.total += 1;
+    if ((p.total_stock || 0) > 0) cur.inStock += 1;
+    map.set(c, cur);
+  });
+  const sorted = [...map.entries()].filter(([, st]) => st.inStock > 0).sort((a, b) => a[0].localeCompare(b[0]));
+  return `${titleBlock('Категории Tally', 'Группы строго как в учётной базе Tally (A1–L72)')}
+    <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:10px">
+      ${sorted.map(([cat, st]) => `<div class="card" data-action="open-cat" data-cat="${escapeAttr(cat)}" style="padding:14px;cursor:pointer;display:flex;justify-content:space-between;align-items:center">
+        <div style="min-width:0;padding-right:8px">
+          <div style="font-weight:700;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(cat)}</div>
+          <div class="muted" style="font-size:12px;margin-top:3px">В наличии: <strong style="color:#10B981">${st.inStock}</strong> из ${st.total}</div>
+        </div>
+        <span style="color:var(--primary);font-weight:700">→</span>
+      </div>`).join('')}
+    </div>`;
+}
+/* === ЧАСТЬ 4/6: ОБЪЕДИНЁННЫЙ РАЗДЕЛ «ЗУ И ЗАПЧАСТИ ДЛЯ НОУТБУКОВ» === */
+const pickerState = {
+  laptop: { mode: 'charger', brand: 'all', voltage: 'all', watt: 'all', connector: 'all', diag: 'all', res: 'all', hz: 'all', pin: 'all', query: '' },
+  toner: { query: '', tech: 'all', kind: 'all' }
+};
+
+function parseChargerMeta(p) {
+  const text = `${p.name || ''} ${p.tally_name || ''} ${p.short || ''} ${JSON.stringify(p.specs || {})}`.toLowerCase();
+  const vM = text.match(/\b(18\.5|19|19\.5|20)\s*v\b/i);
+  const wM = text.match(/\b(33|40|45|65|90|120|130|135|150|170|180|200|230|240)\s*(?:w|вт)\b/i);
+  let conn = '';
+  if (/type-?c|usb-?c/i.test(text)) conn = 'Type-C';
+  else if (/4\.5\s*[x*х×]\s*3\.0|blue\s*tip|синий/i.test(text)) conn = '4.5x3.0mm';
+  else if (/7\.4\s*[x*х×]\s*5\.0/i.test(text)) conn = '7.4x5.0mm';
+  else if (/5\.5\s*[x*х×]\s*2\.5/i.test(text)) conn = '5.5x2.5mm';
+  else if (/4\.0\s*[x*х×]\s*1\.35/i.test(text)) conn = '4.0x1.35mm';
+  else if (/5\.5\s*[x*х×]\s*1\.7/i.test(text)) conn = '5.5x1.7mm';
+  else if (/3\.0\s*[x*х×]\s*1\.1/i.test(text)) conn = '3.0x1.1mm';
+  else if (/11\s*[x*х×]\s*4\.5|square|прямоугольн|slim\s*tip/i.test(text)) conn = 'Lenovo Square';
+  return { voltage: vM ? vM[1] + 'V' : '', watt: wM ? wM[1] + 'W' : '', connector: conn };
+}
+
+function isNotebookCharger(p) {
+  const cat = (p.category || '').toUpperCase();
+  const title = `${p.name || ''} ${p.tally_name || ''}`.toLowerCase();
+  if (/wi-?fi|bluetooth|microsd|flash|power\s*bank|повербанк|камер|автомобил|телефон|iphone|samsung/i.test(title)) return false;
+  return cat.includes('A8 ADAPTER FOR NOTEBOOK') || cat.includes('ADAPTER FOR NOTEBOOK') ||
+    /adapter for notebook|зарядное устройство для ноутбук|блок питания для ноутбук/i.test(title);
+}
+
+function isLaptopBattery(p) {
+  const cat = (p.category || '').toUpperCase();
+  const title = `${p.name || ''} ${p.tally_name || ''}`.toLowerCase();
+  if (/gp alkaline|gp lithium|aaa|aa\/aaa|ибп|ups|терминал|нивелир|bluetooth|power\s*bank/i.test(title)) return false;
+  return cat.includes('A9 BATTERY FOR NOTEBOOK') || cat.includes('BATTERY FOR NOTEBOOK') ||
+    /(battery for notebook|батарея для ноутбука|аккумулятор для ноутбука)/i.test(title);
+}
+
+function isLaptopMatrix(p) {
+  const cat = (p.category || '').toUpperCase();
+  return cat.includes('B2 DISPLAY FOR NOTEBOOK') || cat.includes('DISPLAY FOR NOTEBOOK');
+}
+
+function renderLaptopParts() {
+  const s = pickerState.laptop;
+  const chargers = products.filter(isNotebookCharger);
+  const batteries = products.filter(isLaptopBattery);
+  const matrices = products.filter(isLaptopMatrix);
+
+  const base = s.mode === 'charger' ? chargers : (s.mode === 'battery' ? batteries : matrices);
+  const tokens = searchExpanded(s.query);
+
+  const filtered = base.filter(p => {
+    const txt = `${productText(p)} ${JSON.stringify(p.specs || {}).toLowerCase()}`;
+    if (s.mode === 'charger') {
+      const meta = parseChargerMeta(p);
+      if (s.brand !== 'all' && !txt.includes(s.brand.toLowerCase())) return false;
+      if (s.voltage !== 'all' && meta.voltage !== s.voltage) return false;
+      if (s.watt !== 'all' && meta.watt !== s.watt) return false;
+      if (s.connector !== 'all' && meta.connector !== s.connector) return false;
+    } else if (s.mode === 'matrix') {
+      if (s.diag !== 'all' && !txt.includes(s.diag.toLowerCase())) return false;
+      if (s.res !== 'all' && !txt.includes(s.res.toLowerCase())) return false;
+      if (s.hz !== 'all' && !txt.includes(s.hz.toLowerCase())) return false;
+      if (s.pin !== 'all' && !txt.includes(s.pin.toLowerCase())) return false;
+    }
+    return !tokens.length || tokens.every(t => txt.includes(t));
+  }).sort((a, b) => (a.price_usd || 0) - (b.price_usd || 0));
+
+  const brands = ['HP', 'Dell', 'Lenovo', 'Asus', 'Acer', 'Toshiba', 'Apple'];
+  const voltages = ['18.5V', '19V', '19.5V', '20V'];
+  const watts = ['45W', '65W', '90W', '120W', '135W', '150W', '180W', '230W'];
+  const conns = ['4.5x3.0mm', '7.4x5.0mm', '5.5x2.5mm', '4.0x1.35mm', '5.5x1.7mm', '3.0x1.1mm', 'Lenovo Square', 'Type-C'];
+
+  let extraControls = '';
+  if (s.mode === 'charger') {
+    extraControls = `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px;margin-bottom:10px">
+      <div><label class="field-label">Бренд</label><select class="field" data-field="lp-brand"><option value="all">Все</option>${brands.map(b => `<option value="${b}" ${s.brand === b ? 'selected' : ''}>${b}</option>`).join('')}</select></div>
+      <div><label class="field-label">Вольтаж</label><select class="field" data-field="lp-volt"><option value="all">Любой</option>${voltages.map(v => `<option value="${v}" ${s.voltage === v ? 'selected' : ''}>${v}</option>`).join('')}</select></div>
+      <div><label class="field-label">Мощность</label><select class="field" data-field="lp-watt"><option value="all">Любая</option>${watts.map(w => `<option value="${w}" ${s.watt === w ? 'selected' : ''}>${w}</option>`).join('')}</select></div>
+      <div><label class="field-label">Разъём</label><select class="field" data-field="lp-conn"><option value="all">Любой</option>${conns.map(c => `<option value="${c}" ${s.connector === c ? 'selected' : ''}>${c}</option>`).join('')}</select></div>
+    </div>`;
+  } else if (s.mode === 'matrix') {
+    extraControls = `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;margin-bottom:10px">
+      <div><label class="field-label">Диагональ</label><select class="field" data-field="lp-diag"><option value="all">Все</option><option value="11.6" ${s.diag === '11.6' ? 'selected' : ''}>11.6"</option><option value="13.3" ${s.diag === '13.3' ? 'selected' : ''}>13.3"</option><option value="14.0" ${s.diag === '14.0' ? 'selected' : ''}>14.0"</option><option value="15.6" ${s.diag === '15.6' ? 'selected' : ''}>15.6"</option><option value="17.3" ${s.diag === '17.3' ? 'selected' : ''}>17.3"</option></select></div>
+      <div><label class="field-label">Разрешение</label><select class="field" data-field="lp-res"><option value="all">Все</option><option value="hd" ${s.res === 'hd' ? 'selected' : ''}>HD (1366x768)</option><option value="fhd" ${s.res === 'fhd' ? 'selected' : ''}>FullHD (1920x1080)</option></select></div>
+      <div><label class="field-label">Частота</label><select class="field" data-field="lp-hz"><option value="all">Любая</option><option value="60hz" ${s.hz === '60hz' ? 'selected' : ''}>60 Hz</option><option value="120hz" ${s.hz === '120hz' ? 'selected' : ''}>120 Hz</option><option value="144hz" ${s.hz === '144hz' ? 'selected' : ''}>144 Hz</option></select></div>
+      <div><label class="field-label">Шлейф</label><select class="field" data-field="lp-pin"><option value="all">Любой</option><option value="30pin" ${s.pin === '30pin' ? 'selected' : ''}>30 pin</option><option value="40pin" ${s.pin === '40pin' ? 'selected' : ''}>40 pin</option></select></div>
+    </div>`;
+  }
+
+  return `${titleBlock('ЗУ и запчасти для ноутбуков', 'Подбор блоков питания, аккумуляторов и матриц экрана (B2 DISPLAY)')}
+    <div class="card panel" style="margin-bottom:14px">
+      <div class="btn-group" style="margin-bottom:12px">
+        <button type="button" data-action="lp-mode" data-value="charger" class="${s.mode === 'charger' ? 'selected' : ''}">⚡ Зарядные устройства (${chargers.length})</button>
+        <button type="button" data-action="lp-mode" data-value="battery" class="${s.mode === 'battery' ? 'selected' : ''}">🔋 Батареи (${batteries.length})</button>
+        <button type="button" data-action="lp-mode" data-value="matrix" class="${s.mode === 'matrix' ? 'selected' : ''}">🖥️ Матрицы (${matrices.length})</button>
+      </div>
+      ${extraControls}
+      <div style="display:flex;gap:8px">
+        <input class="field" data-field="lp-query" value="${escapeAttr(s.query)}" placeholder="Модель ноутбука или парт-номер (PA-1900, HT03XL, B156HAN02.1)...">
+        <button type="button" class="btn" data-action="lp-reset">Сбросить</button>
+      </div>
+    </div>
+    <div class="muted" style="font-size:13px;margin-bottom:10px">Найдено: <strong>${filtered.length}</strong> из ${base.length}</div>
+    ${filtered.length ? `<div class="product-grid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:12px">${filtered.slice(0, 80).map(productCard).join('')}</div>`
+      : emptyState('Ничего не найдено', 'Измените параметры фильтра или нажмите «Сбросить».')}`;
+}
+/* === ЧАСТЬ 5/6: ПРИНТЕРЫ, РАСХОДНИКИ И ЗАПЧАСТИ (СТРУЙНЫЙ / ЛАЗЕРНЫЙ) === */
+function classifyPrinterGroup(p) {
+  const cat = (p.category || '').toUpperCase();
+  const title = `${p.name || ''} ${p.tally_name || ''}`.toLowerCase();
+
+  // Сами принтеры и МФУ (E2, E3 COPIER)
+  if (/^E2\s+PRINTER/i.test(cat) || cat.includes('E3 COPIER')) {
+    const isInk = cat.includes('INKJET') || cat.includes('DOTMATRIX');
+    return { kind: 'printer', tech: isInk ? 'inkjet' : 'laser' };
+  }
+  // Картриджи (E4, E42, E44)
+  if (/^E4\b|^E42\b|^E44\b/i.test(cat) || cat.includes('CARTRIDGE FOR')) {
+    const isInk = cat.includes('INKJET') || /\b(струйн\w*|inkjet|pixma|deskjet)\b/i.test(title);
+    return { kind: 'cartridge', tech: isInk ? 'inkjet' : 'laser' };
+  }
+  // Краски, чернила, тонеры (F2)
+  if (cat.includes('F2 INK') || cat.includes('INK FOR CARTRIDGE')) {
+    return { kind: 'ink_toner', tech: 'inkjet' };
+  }
+  if (cat.includes('F2 TONER') || cat.includes('TONER FOR CARTRIDGE')) {
+    return { kind: 'ink_toner', tech: 'laser' };
+  }
+  // Запчасти струйных принтеров
+  if (cat.includes('PARTS FOR INK') || cat.includes('PRINTHEAD FOR INKJET')) {
+    return { kind: 'parts', tech: 'inkjet' };
+  }
+  // Запчасти лазерных принтеров (E54, E5, E6, E7, E8, E9, F1)
+  if (/^(E54|E5|E6|E7|E8|E9|F1)\b/i.test(cat) && !cat.includes('PARTS FOR INK') && !cat.includes('PRINTHEAD')) {
+    return { kind: 'parts', tech: 'laser' };
+  }
+  return null;
+}
+
+function getConsumableSearchText(p) {
+  const specsValues = Object.entries(p.specs || {}).map(([k, v]) => `${k}: ${v}`).join(' | ');
+  const raw = `${p.sku || ''} | ${p.name || ''} | ${p.tally_name || ''} | ${specsValues} | ${p.short || ''}`.toLowerCase();
+  // Убираем заводские коды запчастей (RM1-4008, C13T00S24A, 3010C002), чтобы цифры в них не путались с номером принтера
+  return raw.replace(/\b(?:[a-z]{1,4}\d{1,3}[a-z0-9-]{4,}|\d{4}[a-z]\d{3})\b/g, ' ');
+}
+
+function renderToner() {
+  const s = pickerState.toner;
+  if (!s.tech) s.tech = 'all';
+
+  const printerItems = products
+    .map(p => ({ p, meta: classifyPrinterGroup(p) }))
+    .filter(x => x.meta !== null);
+
+  const filtered = printerItems.filter(({ p, meta }) => {
+    if (s.kind === 'printer' && (p.total_stock || 0) <= 0) return false;
+    if (s.kind !== 'all' && meta.kind !== s.kind) return false;
+    if (s.tech !== 'all' && meta.tech !== s.tech) return false;
+
+    if (s.query.trim()) {
+      const fullTxt = getConsumableSearchText(p);
+      const words = s.query.trim().toLowerCase().split(/[\s\-_/,;]+/).filter(Boolean);
+      const ok = words.every(w => {
+        const wEsc = w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        if (/^[a-zа-я]+\d+/.test(w)) {
+          return new RegExp(`(?:^|[^a-zа-я0-9])${wEsc}(?:$|[^0-9])`, 'i').test(fullTxt);
+        }
+        return new RegExp(`(?:^|[^a-zа-я0-9])(?:[a-z]{1,3})?${wEsc}(?:$|[^a-zа-я0-9])`, 'i').test(fullTxt);
+      });
+      if (!ok) return false;
+    }
+    return true;
+  }).sort((a, b) => {
+    const order = { printer: 1, cartridge: 2, ink_toner: 3, parts: 4 };
+    const d = order[a.meta.kind] - order[b.meta.kind];
+    if (d !== 0) return d;
+    return (a.p.price_usd || 0) - (b.p.price_usd || 0);
+  });
+
+  const byTech = x => s.tech === 'all' || x.meta.tech === s.tech;
+  const prnCnt = printerItems.filter(x => byTech(x) && x.meta.kind === 'printer' && (x.p.total_stock || 0) > 0).length;
+  const crtCnt = printerItems.filter(x => byTech(x) && x.meta.kind === 'cartridge').length;
+  const inkCnt = printerItems.filter(x => byTech(x) && x.meta.kind === 'ink_toner').length;
+  const prtCnt = printerItems.filter(x => byTech(x) && x.meta.kind === 'parts').length;
+
+  return `${titleBlock('Принтеры, расходники и запчасти', 'Разделение по технологии печати (Струйный / Лазерный) и строгим группам Tally')}
+    <div class="card panel" style="margin-bottom:14px">
+      <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:12px">
+        <div class="btn-group">
+          <button type="button" data-action="toner-tech" data-value="all" class="${s.tech === 'all' ? 'selected' : ''}">Все типы печати</button>
+          <button type="button" data-action="toner-tech" data-value="inkjet" class="${s.tech === 'inkjet' ? 'selected' : ''}">💧 Струйный (Inkjet)</button>
+          <button type="button" data-action="toner-tech" data-value="laser" class="${s.tech === 'laser' ? 'selected' : ''}">🔦 Лазерный (Laser)</button>
+        </div>
+      </div>
+
+      <div class="btn-group" style="margin-bottom:12px">
+        <button type="button" data-action="toner-kind" data-value="all" class="${s.kind === 'all' ? 'selected' : ''}">Все разделы</button>
+        <button type="button" data-action="toner-kind" data-value="printer" class="${s.kind === 'printer' ? 'selected' : ''}">🖨️ Принтеры в наличии (${prnCnt})</button>
+        <button type="button" data-action="toner-kind" data-value="cartridge" class="${s.kind === 'cartridge' ? 'selected' : ''}">📦 Картриджи (${crtCnt})</button>
+        <button type="button" data-action="toner-kind" data-value="ink_toner" class="${s.kind === 'ink_toner' ? 'selected' : ''}">🧪 Краски / Чернила / Тонеры (${inkCnt})</button>
+        <button type="button" data-action="toner-kind" data-value="parts" class="${s.kind === 'parts' ? 'selected' : ''}">⚙️ Запчасти и ЗИП (${prtCnt})</button>
+      </div>
+
+      <div style="display:flex;gap:8px">
+        <input class="field" data-field="toner-query" value="${escapeAttr(s.query)}" placeholder="Модель принтера, МФУ или картриджа (L3250, G3411, MF3010, P1102, 85A)...">
+        <button type="button" class="btn" data-action="toner-reset">Сбросить</button>
+      </div>
+    </div>
+    <div class="muted" style="font-size:13px;margin-bottom:10px">Найдено позиций: <strong>${filtered.length}</strong></div>
+    ${filtered.length ? `<div class="product-grid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:12px">${filtered.slice(0, 80).map(x => productCard(x.p)).join('')}</div>`
+      : emptyState('Ничего не найдено', 'Попробуйте сменить тип печати (Струйный / Лазерный) или сбросить фильтр.')}`;
+}
+
+/* === ЧАСТЬ 6A/6: ИНЖЕНЕРНАЯ СБОРКА ПК (СОКЕТЫ, TDP, МОЩНОСТЬ ВТ, КОРПУСА) === */
+const pcState = {
+  budgetTmt: 12000, profile: 'office', cpuVendor: 'all', needCase: true, needHdd: false,
+  slots: { cpu: null, cooler: null, mb: null, ram: null, gpu: null, ssd: null, hdd: null, psu: null, pc_case: null }
+};
+
+function detectSocket(raw) {
+  const m = raw.match(/\b(lga\s*1851|lga\s*1700|lga\s*1200|lga\s*1151|lga\s*1150|lga\s*1155|am5|am4|am3)\b/i);
+  if (m) return m[1].replace(/\s+/g, '').toUpperCase();
+  // По чипсетам материнских плат
+  if (/\b(h81|b85|h87|z87|h97|z97)\b/i.test(raw)) return 'LGA1150';
+  if (/\b(h110|b150|h170|z170|b250|h270|z270|h310|b360|b365|h370|z370|z390)\b/i.test(raw)) return 'LGA1151';
+  if (/\b(h410|b460|h470|z490|h510|b560|h570|z590)\b/i.test(raw)) return 'LGA1200';
+  if (/\b(h610|b660|h670|z690|b760|h770|z790)\b/i.test(raw)) return 'LGA1700';
+  if (/\b(h810|b860|z890)\b/i.test(raw)) return 'LGA1851';
+  if (/\b(a320|b350|x370|b450|x470|a520|b550|x570)\b/i.test(raw)) return 'AM4';
+  if (/\b(a620|b650|x670|b840|b850|x870)\b/i.test(raw)) return 'AM5';
+  // По поколению процессоров Intel / AMD
+  if (/\bi[3579]-4\d{3}\b/i.test(raw)) return 'LGA1150';
+  if (/\bi[3579]-[6789]\d{3}\b/i.test(raw)) return 'LGA1151';
+  if (/\bi[3579]-1[01]\d{3}\b/i.test(raw)) return 'LGA1200';
+  if (/\bi[3579]-1[234]\d{3}\b/i.test(raw)) return 'LGA1700';
+  if (/\b(245k|265k|285k|ultra\s*[579])\b/i.test(raw)) return 'LGA1851';
+  if (/\bryzen\s*[3579]\s*[12345]\d{3}\b/i.test(raw)) return 'AM4';
+  if (/\bryzen\s*[579]\s*[789]\d{3}\b/i.test(raw)) return 'AM5';
+  return '';
+}
+
+function parseCpuTdp(raw) {
+  const m = raw.match(/\b(\d{2,3})\s*(?:w|вт)\b/i);
+  if (m) return parseInt(m[1], 10);
+  if (/\b(i9|ryzen\s*9|14700k|13700k|12700k|285k|265k)\b/i.test(raw)) return 180;
+  if (/\b(i7|ryzen\s*7|14600k|13600k|12600k|245k)\b/i.test(raw)) return 125;
+  return 65;
+}
+
+function parseGpuWatt(raw) {
+  if (/\b(4090|3090|7900\s*xtx)\b/i.test(raw)) return 420;
+  if (/\b(4080|4070\s*ti|3080|7900\s*xt|7800\s*xt)\b/i.test(raw)) return 285;
+  if (/\b(4070|3070|7700\s*xt|6700\s*xt)\b/i.test(raw)) return 210;
+  if (/\b(4060|3060|7600|6600)\b/i.test(raw)) return 150;
+  if (/\b(3050|1660|1650|1050|rx\s*6500|rx\s*6400)\b/i.test(raw)) return 90;
+  if (/\b(gt\s*1030|gt\s*730|gt\s*710|r5\s*230)\b/i.test(raw)) return 35;
+  return 130;
+}
+
+function extractPcSpecs(p) {
+  const raw = `${p.name || ''} ${p.tally_name || ''} ${JSON.stringify(p.specs || {})}`.toLowerCase();
+  const ramM = raw.match(/\b(ddr5|ddr4|ddr3)\b/i);
+  const wattM = raw.match(/\b(350|400|450|500|550|600|650|700|750|800|850|1000|1200)\s*(?:w|вт)\b/i);
+  const noIgpu = /\bi[3579]-\d{4,5}f\b|\bryzen\s*[579]\s*\d{4}f\b|\b245kf\b|\b265kf\b|\b285kf\b/i.test(raw);
+  const vendor = /\b(amd|ryzen|athlon)\b/i.test(raw) ? 'AMD' : (/\b(intel|core|pentium|celeron)\b/i.test(raw) ? 'Intel' : '');
+  const isGamingGpu = /\b(rtx|gtx|radeon\s*rx|arc\s*a[57])\b/i.test(raw) && !/\b(gt\s*710|gt\s*730|gt\s*1030|gt\s*610)\b/i.test(raw);
+  return {
+    socket: detectSocket(raw),
+    ram: ramM ? ramM[1].toUpperCase() : '',
+    watt: wattM ? parseInt(wattM[1], 10) : 0,
+    tdp: parseCpuTdp(raw),
+    gpuWatt: parseGpuWatt(raw),
+    noIgpu,
+    vendor,
+    isGamingGpu
+  };
+}
+
+function classifyPcComponent(p) {
+  if (!p || (p.total_stock || 0) <= 0 || p.used || (p.price_usd || 0) <= 0) return '';
+  const cat = (p.category || '').toUpperCase();
+  const title = `${p.name || ''} ${p.tally_name || ''}`.toUpperCase();
+  if (cat.includes('B7 CPU FOR PC') && !title.includes('THERMAL') && !title.includes('ТЕРМО')) return 'cpu';
+  if ((cat.includes('B85 COOLER FOR CPU') || cat.includes('B85 LIQUID COOLING')) && !cat.includes('SSD')) return 'cooler';
+  if (cat.includes('B9 MOTHERBOARD FOR PC')) return 'mb';
+  if (cat.includes('C1 RAM FOR PC') && !cat.includes('HEATSINK') && !title.includes('РАДИАТОР')) return 'ram';
+  if (cat.includes('C4 VGA CARD FOR PC')) return 'gpu';
+  if ((cat.includes('C3 SSD SATA') || cat.includes('C45 SSD NVME')) && !cat.includes('HEATSINK') && !title.includes('APPLE') && !title.includes('MACBOOK')) return 'ssd';
+  if (cat.includes('C2 HDD INTERNAL FOR PC')) return 'hdd';
+  if (cat.includes('C8 POWER SUPPLY FOR PC')) return 'psu';
+  if (cat.includes('C6 CASE FOR PC') || cat.includes('C7 CASE FOR PC')) return 'pc_case';
+  return '';
+}
+
+function calcPcSystemWatts(slots) {
+  let w = 45;
+  if (slots.cpu) w += extractPcSpecs(slots.cpu).tdp;
+  if (slots.gpu) w += extractPcSpecs(slots.gpu).gpuWatt;
+  if (slots.hdd) w += 12;
+  return w;
+}
+
+function getPcSlotOptions(slotKey) {
+  const cpuS = pcState.slots.cpu ? extractPcSpecs(pcState.slots.cpu) : null;
+  const mbS = pcState.slots.mb ? extractPcSpecs(pcState.slots.mb) : null;
+  const sysWatts = calcPcSystemWatts(pcState.slots);
+  const recPsuWatt = Math.ceil((sysWatts * 1.25) / 50) * 50;
+
+  return products.filter(p => {
+    if (classifyPcComponent(p) !== slotKey) return false;
+    const sp = extractPcSpecs(p);
+    const catU = (p.category || '').toUpperCase();
+
+    if (slotKey === 'cpu' && pcState.cpuVendor !== 'all' && sp.vendor !== pcState.cpuVendor) return false;
+    if (slotKey === 'cooler' && cpuS && cpuS.tdp >= 125 && sp.watt > 0 && sp.watt < cpuS.tdp) return false;
+    if (slotKey === 'mb' && cpuS?.socket && (!sp.socket || cpuS.socket !== sp.socket)) return false;
+    if (slotKey === 'cpu' && mbS?.socket && (!sp.socket || mbS.socket !== sp.socket)) return false;
+    if (slotKey === 'ram' && mbS?.ram && (!sp.ram || mbS.ram !== sp.ram)) return false;
+    if (slotKey === 'gpu') {
+      if (pcState.profile === 'gaming' && !sp.isGamingGpu) return false;
+      if (pcState.profile === 'office' && sp.isGamingGpu && (p.price_usd || 0) > 150) return false;
+    }
+    if (slotKey === 'ssd' && pcState.profile === 'gaming' && !catU.includes('NVME') && !/nvme|m\.2/i.test(p.name)) return false;
+    if (slotKey === 'psu' && sp.watt > 0 && sp.watt < recPsuWatt) return false;
+    if (slotKey === 'pc_case' && pcState.profile === 'gaming' && catU.includes('WITH PSU')) return false;
+    return true;
+  }).sort((a, b) => (a.price_usd || 0) - (b.price_usd || 0));
+}
+
+function autoBuildPc() {
+  const maxUsd = Math.max(120, (Number(pcState.budgetTmt) || 12000) / (getRate() * 1.05));
+  const isGaming = pcState.profile === 'gaming';
+  const w = isGaming
+    ? { cpu: 0.21, cooler: 0.04, mb: 0.12, ram: 0.09, gpu: 0.35, ssd: 0.07, psu: 0.07, pc_case: 0.05 }
+    : { cpu: 0.32, cooler: 0.03, mb: 0.21, ram: 0.14, gpu: 0.00, ssd: 0.14, psu: 0.09, pc_case: 0.07 };
+
+  const pick = (list, target) => {
+    if (!list.length) return null;
+    const ok = list.filter(x => x.price_usd <= target);
+    return ok.length ? ok[ok.length - 1] : list[0];
+  };
+
+  pcState.slots = { cpu: null, cooler: null, mb: null, ram: null, gpu: null, ssd: null, hdd: null, psu: null, pc_case: null };
+  const allCpus = getPcSlotOptions('cpu');
+  const validCpus = isGaming ? allCpus : allCpus.filter(c => !extractPcSpecs(c).noIgpu);
+  const cpu = pick(validCpus.length ? validCpus : allCpus, maxUsd * w.cpu);
+  pcState.slots.cpu = cpu;
+  pcState.slots.cooler = pick(getPcSlotOptions('cooler'), maxUsd * w.cooler);
+  pcState.slots.mb = pick(getPcSlotOptions('mb'), maxUsd * w.mb);
+  pcState.slots.ram = pick(getPcSlotOptions('ram'), maxUsd * w.ram);
+  if (isGaming || (cpu && extractPcSpecs(cpu).noIgpu)) pcState.slots.gpu = pick(getPcSlotOptions('gpu'), maxUsd * (isGaming ? w.gpu : 0.22));
+  pcState.slots.ssd = pick(getPcSlotOptions('ssd'), maxUsd * w.ssd);
+  if (pcState.needHdd) pcState.slots.hdd = pick(getPcSlotOptions('hdd'), maxUsd * 0.06);
+
+  if (pcState.needCase) {
+    const cases = getPcSlotOptions('pc_case');
+    if (!isGaming) {
+      const caseWithPsu = cases.filter(c => (c.category || '').toUpperCase().includes('WITH PSU'));
+      if (caseWithPsu.length && !pcState.slots.gpu) {
+        pcState.slots.pc_case = pick(caseWithPsu, maxUsd * (w.pc_case + w.psu));
+        pcState.slots.psu = null;
+        return;
+      }
+    }
+    pcState.slots.pc_case = pick(cases, maxUsd * w.pc_case);
+  }
+  pcState.slots.psu = pick(getPcSlotOptions('psu'), maxUsd * w.psu);
+}
+/* === ЧАСТЬ 6B/6: ИНТЕРФЕЙС СБОРКИ ПК, ЭКРАНЫ, ОБОЛОЧКА И ЗАПУСК === */
+function renderPcBuilder() {
+  const chosen = Object.values(pcState.slots).filter(Boolean);
+  const totalUsd = chosen.reduce((s, p) => s + (p.price_usd || 0), 0);
+  const totalTmt = chosen.reduce((s, p) => s + calcTmt(p.price_usd || 0), 0);
+  const diffTmt = (Number(pcState.budgetTmt) || 0) - totalTmt;
+  const sysWatts = calcPcSystemWatts(pcState.slots);
+  const recPsu = Math.ceil((sysWatts * 1.25) / 50) * 50;
+  const caseHasPsu = pcState.slots.pc_case && (pcState.slots.pc_case.category || '').toUpperCase().includes('WITH PSU');
+
+  const slotDefs = [
+    { key: 'cpu', label: '1. Процессор (CPU)' },
+    { key: 'cooler', label: '2. Охлаждение CPU' },
+    { key: 'mb', label: '3. Материнская плата' },
+    { key: 'ram', label: '4. Оперативная память' },
+    { key: 'gpu', label: '5. Видеокарта' },
+    { key: 'ssd', label: pcState.profile === 'gaming' ? '6. Накопитель SSD NVMe' : '6. Накопитель SSD' },
+    ...(pcState.needHdd ? [{ key: 'hdd', label: '6б. Доп. жёсткий диск HDD' }] : []),
+    ...(!caseHasPsu ? [{ key: 'psu', label: `7. Блок питания (рек. от ${recPsu}W)` }] : []),
+    ...(pcState.needCase ? [{ key: 'pc_case', label: '8. Корпус ПК' }] : [])
+  ];
+
+  const issues = [];
+  const cpuS = pcState.slots.cpu ? extractPcSpecs(pcState.slots.cpu) : null;
+  const mbS = pcState.slots.mb ? extractPcSpecs(pcState.slots.mb) : null;
+  const ramS = pcState.slots.ram ? extractPcSpecs(pcState.slots.ram) : null;
+  const psuS = pcState.slots.psu ? extractPcSpecs(pcState.slots.psu) : null;
+  if (cpuS?.socket && mbS?.socket && cpuS.socket !== mbS.socket) issues.push(`Несовместимый сокет: CPU (${cpuS.socket}) ≠ Плата (${mbS.socket})`);
+  if (mbS?.ram && ramS?.ram && mbS.ram !== ramS.ram) issues.push(`Несовместимая ОЗУ: Плата (${mbS.ram}) ≠ Память (${ramS.ram})`);
+  if (cpuS?.noIgpu && !pcState.slots.gpu) issues.push('Процессор без встроенной графики (F) — добавьте видеокарту');
+  if (!caseHasPsu && psuS?.watt > 0 && psuS.watt < recPsu) issues.push(`Слабый БП (${psuS.watt}W) — для системы ${sysWatts}W нужен БП от ${recPsu}W`);
+
+  return `${titleBlock('Инженерная сборка ПК', 'Совместимость по сокету, TDP, мощности БП и профилю использования')}
+    <div class="card panel fade-in" style="margin-bottom:14px">
+      <div style="display:flex;flex-wrap:wrap;gap:12px;align-items:flex-end">
+        <div><label class="field-label">Бюджет (TMT)</label><input class="field" type="number" step="500" data-field="pc-budget" value="${pcState.budgetTmt}" style="width:140px"></div>
+        <div><label class="field-label">Профиль</label><div class="btn-group">
+          <button type="button" data-action="pc-profile" data-value="office" class="${pcState.profile === 'office' ? 'selected' : ''}">Офисный</button>
+          <button type="button" data-action="pc-profile" data-value="gaming" class="${pcState.profile === 'gaming' ? 'selected' : ''}">Игровой</button>
+        </div></div>
+        <div><label class="field-label">Платформа</label><div class="btn-group">
+          <button type="button" data-action="pc-vendor" data-value="all" class="${pcState.cpuVendor === 'all' ? 'selected' : ''}">Все</button>
+          <button type="button" data-action="pc-vendor" data-value="Intel" class="${pcState.cpuVendor === 'Intel' ? 'selected' : ''}">Intel</button>
+          <button type="button" data-action="pc-vendor" data-value="AMD" class="${pcState.cpuVendor === 'AMD' ? 'selected' : ''}">AMD</button>
+        </div></div>
+        <button type="button" class="btn btn-primary" data-action="pc-autobuild">⚡ Автоподбор</button>
+        <button type="button" class="btn" data-action="pc-reset">Очистить</button>
+      </div>
+      <div style="display:flex;gap:16px;flex-wrap:wrap;margin-top:12px;font-size:13px">
+        <label style="cursor:pointer;display:flex;align-items:center;gap:6px"><input type="checkbox" data-field="pc-need-case" ${pcState.needCase ? 'checked' : ''}> Нужен корпус ПК</label>
+        <label style="cursor:pointer;display:flex;align-items:center;gap:6px"><input type="checkbox" data-field="pc-need-hdd" ${pcState.needHdd ? 'checked' : ''}> Добавить второй диск (HDD)</label>
+        <span class="chip">⚡ Потребление ПК: <strong>~${sysWatts} Вт</strong> (БП от ${recPsu}W)</span>
+      </div>
+      ${issues.length ? `<div style="margin-top:10px;padding:10px;background:#FEF2F2;border:1px solid #FECACA;border-radius:8px;color:#B91C1C;font-size:13px">${issues.map(i => `⚠️ ${esc(i)}`).join('<br>')}</div>`
+        : (chosen.length ? `<div style="margin-top:10px;padding:8px 10px;background:#ECFDF5;border:1px solid #A7F3D0;border-radius:8px;color:#047857;font-size:13px">✅ Все комплектующие совместимы и сбалансированы</div>` : '')}
+    </div>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:14px;align-items:start">
+      <div class="card panel" style="display:flex;flex-direction:column;gap:10px">
+        ${slotDefs.map(s => {
+          const cur = pcState.slots[s.key];
+          const opts = getPcSlotOptions(s.key);
+          const merged = cur && !opts.some(x => x.id === cur.id) ? [cur, ...opts] : opts;
+          return `<div style="padding:10px;border:1px solid var(--border);border-radius:10px;background:var(--chip-bg)">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+              <span style="font-size:12px;font-weight:700;color:var(--muted)">${s.label} (${merged.length})</span>
+              ${cur ? `<strong style="font-size:13px;color:var(--primary)">${fmt(calcTmt(cur.price_usd), 0)} TMT <span class="muted" style="font-weight:400">($${fmt(cur.price_usd)})</span></strong>` : ''}
+            </div>
+            <div style="display:flex;gap:8px;align-items:center">
+              ${cur?.image ? `<img src="${escapeAttr(cur.image)}" onerror="this.style.display='none'" style="width:40px;height:40px;object-fit:contain;background:#fff;border-radius:6px;padding:2px;flex-shrink:0">` : ''}
+              <select class="field" data-field="pc-select-slot" data-slot="${s.key}">
+                <option value="">— Не выбрано —</option>
+                ${merged.map(it => `<option value="${escapeAttr(it.id)}" ${cur?.id === it.id ? 'selected' : ''}>${esc(it.name)} — ${fmt(calcTmt(it.price_usd), 0)} TMT ($${fmt(it.price_usd)})</option>`).join('')}
+              </select>
+            </div>
+          </div>`;
+        }).join('')}
+      </div>
+      <div class="card panel" style="position:sticky;top:70px">
+        <div style="font-weight:800;font-size:16px;margin-bottom:12px">Итоговая сводка сборки</div>
+        <div style="display:flex;justify-content:space-between;font-size:14px;margin-bottom:6px"><span class="muted">Деталей выбрано:</span><strong>${chosen.length} шт.</strong></div>
+        <div style="display:flex;justify-content:space-between;font-size:14px;margin-bottom:6px"><span class="muted">Расчётная мощность:</span><strong>~${sysWatts} Вт</strong></div>
+        <div style="display:flex;justify-content:space-between;font-size:14px;margin-bottom:6px"><span class="muted">Рекомендуемый БП:</span><strong>от ${recPsu} Вт</strong></div>
+        <div style="border-top:1px solid var(--border);margin:10px 0;padding-top:10px">
+          <div style="display:flex;justify-content:space-between;font-size:19px;color:var(--primary);font-weight:800"><span>Итого TMT:</span><span>${fmt(totalTmt, 0)} TMT</span></div>
+          <div class="muted" style="display:flex;justify-content:space-between;font-size:13px;margin:4px 0"><span>В долларах (курс ${getRate()}):</span><strong>$${fmt(totalUsd)}</strong></div>
+          <div style="display:flex;justify-content:space-between;font-size:13px;color:${diffTmt >= 0 ? '#10B981' : '#EF4444'};margin-bottom:14px"><span>${diffTmt >= 0 ? 'Остаток бюджета:' : 'Превышение:'}</span><strong>${fmt(Math.abs(diffTmt), 0)} TMT</strong></div>
+          <button type="button" class="btn btn-primary" style="width:100%;padding:11px" data-action="pc-to-quote" ${chosen.length ? '' : 'disabled'}>🛒 Добавить сборку в корзину</button>
+        </div>
+      </div>
+    </div>`;
+}
+
+let whTab = 'S1EFO';
+function renderWarehouses() {
+  const tabs = ['S1EFO', 'S2BLDL', 'S3MAG', 'S4 SECOND FLOOR', 'S NEW PRIHOD', 'Z STORE B/U', 'REALIZATION'];
+  const list = products.filter(p => whTab === 'REALIZATION' ? p.realization : ((p.stocks || {})[whTab] || 0) > 0);
+  return `${titleBlock('Склады, приход и реализация', 'Остатки по точкам хранения и контрагентам')}
+    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:14px">${tabs.map(t => `<button type="button" class="btn ${whTab === t ? 'btn-primary' : ''}" style="font-size:12px" data-action="wh-tab" data-value="${escapeAttr(t)}">${t === 'REALIZATION' ? 'Реализация' : esc(t)}</button>`).join('')}</div>
+    <div class="muted" style="font-size:13px;margin-bottom:10px">Позиций: <strong>${list.length}</strong></div>
+    ${list.length ? `<div class="product-grid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:12px">${list.slice(0, 80).map(productCard).join('')}</div>` : emptyState('На выбранном складе пусто', '')}`;
+}
+
+function renderContacts() {
+  return `${titleBlock('База контактов', 'Водители, кладовщики и реализаторы')}
+    <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:12px">
+      ${contacts.length ? contacts.map(c => `<div class="card panel">
+        <div style="font-size:11px;color:var(--primary);font-weight:700">${esc(c.role || 'Сотрудник')} ${c.warehouse ? `· ${esc(c.warehouse)}` : ''}</div>
+        <div style="font-size:16px;font-weight:700;margin:4px 0">${esc(c.name)}</div>
+        <div class="muted" style="font-size:13px;margin-bottom:10px">${esc(c.phone || 'Телефон не указан')}</div>
+        ${c.phone ? `<a href="tel:${escapeAttr(c.phone)}" class="btn btn-primary" style="text-decoration:none;font-size:12px">📞 Позвонить</a>` : ''}
+      </div>`).join('') : emptyState('Список контактов пуст', 'Добавьте контакты в 01_INPUT/contacts.csv.')}
+    </div>`;
+}
+
+function renderQuote() {
+  const totalUsd = quoteCart.reduce((s, x) => s + (x.price_usd || 0) * x.qty, 0);
+  const totalTmt = quoteCart.reduce((s, x) => s + calcTmt(x.price_usd || 0) * x.qty, 0);
+  return `${titleBlock('Корзина', 'Расчёт заказа для клиента (курс ' + getRate() + ')')}
+    <div class="card panel">
+      ${quoteCart.length ? `${quoteCart.map((x, idx) => `<div style="display:flex;justify-content:space-between;align-items:center;padding:10px 0;border-bottom:1px solid var(--border);gap:10px">
+        <div style="min-width:0">
+          <div style="font-weight:600;font-size:13px">${esc(x.name)}</div>
+          <div class="muted" style="font-size:11px">${esc(x.sku)} · ${fmt(calcTmt(x.price_usd), 0)} TMT ($${fmt(x.price_usd)}) × ${x.qty} шт.</div>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px;flex-shrink:0">
+          <button type="button" class="btn" style="padding:3px 8px" data-action="q-dec" data-idx="${idx}">−</button>
+          <strong>${x.qty}</strong>
+          <button type="button" class="btn" style="padding:3px 8px" data-action="q-inc" data-idx="${idx}">+</button>
+          <button type="button" class="btn" style="padding:3px 8px;color:#EF4444" data-action="q-del" data-idx="${idx}">✕</button>
+        </div>
+      </div>`).join('')}
+      <div style="margin-top:14px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px">
+        <div>
+          <div style="font-size:18px;font-weight:800;color:var(--primary)">Итого: ${fmt(totalTmt, 0)} TMT</div>
+          <div class="muted" style="font-size:13px">В долларах: <strong>$${fmt(totalUsd)}</strong></div>
+        </div>
+        <div style="display:flex;gap:8px">
+          <button type="button" class="btn btn-primary" data-action="q-copy">📋 Скопировать заказ</button>
+          <button type="button" class="btn" data-action="q-clear">Очистить</button>
+        </div>
+      </div>` : emptyState('Корзина пуста', 'Добавляйте товары из каталога, подборщиков или сборки ПК.')}
+    </div>`;
+}
+
+function renderModeration() {
+  return `${titleBlock('Модерация сайта', 'Товары в наличии в Tally, скрытые на витрине')}
+    <div class="card panel">
+      <div class="muted" style="font-size:13px;margin-bottom:10px">Замечаний: <strong>${modErrors.length}</strong></div>
+      ${modErrors.length ? modErrors.slice(0, 150).map(e => `<div style="padding:8px 0;border-bottom:1px solid var(--border);font-size:13px"><strong>${esc(e.source)}</strong>: ${esc(e.message)}</div>`).join('') : emptyState('Ошибок модерации нет', '')}
+    </div>`;
+}
+
+function renderSettings() {
+  return `${titleBlock('Настройки администратора', 'Тема оформления, синхронизация Google Drive и единый курс валюты')}
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px">
+      <div class="card panel">
+        <div style="font-weight:700;margin-bottom:10px">Тема оформления</div>
+        <div class="btn-group">
+          <button type="button" data-action="set-theme" data-value="light" class="${appTheme === 'light' ? 'selected' : ''}">☀️ Светлая</button>
+          <button type="button" data-action="set-theme" data-value="dark" class="${appTheme === 'dark' ? 'selected' : ''}">🌙 Тёмная</button>
+        </div>
+      </div>
+      <div class="card panel">
+        <div style="font-weight:700;margin-bottom:10px">Единый курс валюты (TMT за 1 USD)</div>
+        <div style="display:flex;gap:8px">
+          <input id="storeRateInput" class="field" type="number" step="0.1" value="${getRate()}">
+          <button type="button" class="btn btn-primary" data-action="save-rates">Сохранить курс</button>
+        </div>
+      </div>
+      <div class="card panel">
+        <div style="font-weight:700;margin-bottom:10px">Синхронизация базы (GZIP)</div>
+        <div style="display:flex;gap:8px;margin-bottom:10px">
+          <input id="driveIdInput" class="field" value="${escapeAttr(localStorage.getItem('GDRIVE_FILE_ID') || DEFAULT_DRIVE_ID)}">
+          <button type="button" class="btn btn-primary" data-action="save-drive">OK</button>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button type="button" class="btn btn-primary" data-action="sync-drive">☁️ Google Drive</button>
+          <label class="btn" style="cursor:pointer">📁 Импорт файла<input type="file" id="manualFileInput" accept=".gz,.json" style="display:none"></label>
+        </div>
+      </div>
+    </div>`;
+}
+
+function renderShell() {
+  const cartQty = quoteCart.reduce((s, x) => s + x.qty, 0);
+  const navItems = [
+    { id: 'catalog', label: 'Каталог и поиск', icon: '🔍' },
+    { id: 'categories', label: 'Категории Tally', icon: '📁' },
+    { id: 'laptop', label: 'ЗУ и запчасти ноутбуков', icon: '⚡' },
+    { id: 'toner', label: 'Принтеры и расходники', icon: '🖨️' },
+    { id: 'pc', label: 'Сборка ПК', icon: '🖥️' },
+    ...(authState.canWarehouses ? [{ id: 'warehouses', label: 'Склады и приход', icon: '🏢' }] : []),
+    ...(authState.canContacts ? [{ id: 'contacts', label: 'Контакты', icon: '📞' }] : []),
+    { id: 'quote', label: `Корзина (${cartQty})`, icon: '🛒' },
+    ...(canModerate() ? [{ id: 'moderation', label: 'Модерация сайта', icon: '🛡️' }] : []),
+    ...(authState.canAdmin ? [{ id: 'settings', label: 'Настройки', icon: '⚙️' }] : [])
+  ];
+
+  document.body.innerHTML = `<div style="display:flex;min-height:100vh">
+    <div id="drawerBackdrop" class="drawer-backdrop"></div>
+    <aside id="sideNav" class="sidebar" style="width:240px;padding:16px 12px;display:flex;flex-direction:column;justify-content:space-between;flex-shrink:0">
+      <div>
+        <div style="display:flex;align-items:center;gap:10px;padding:4px 8px 16px;border-bottom:1px solid var(--border);margin-bottom:12px">
+          <div style="width:36px;height:36px;border-radius:10px;background:var(--primary);color:#fff;display:flex;align-items:center;justify-content:center;font-weight:800">AK</div>
+          <div><div style="font-weight:800;font-size:15px">Ak Yol</div><div class="muted" style="font-size:11px">Computers</div></div>
+        </div>
+        <nav style="display:flex;flex-direction:column;gap:4px">
+          ${navItems.map(n => `<button type="button" data-action="nav" data-tab="${n.id}" class="nav-btn ${uiState.tab === n.id ? 'active' : ''}"><span>${n.icon}</span><span>${n.label}</span></button>`).join('')}
+        </nav>
+      </div>
+      <div id="dbStatusText" class="muted" style="font-size:11px;padding:10px 8px;border-top:1px solid var(--border)">${fmt(products.length, 0)} товаров</div>
+    </aside>
+    <div style="flex:1;min-width:0;display:flex;flex-direction:column">
+      <header class="topbar" style="height:56px;padding:0 16px;display:flex;align-items:center;justify-content:space-between;gap:10px">
+        <div style="display:flex;align-items:center;gap:10px">
+          <button type="button" id="mobileMenuBtn" class="btn mobile-only" style="display:none;padding:6px 10px">☰</button>
+          <span style="font-weight:700;font-size:14px">${esc(authState.name)}</span>
+          <span class="chip" style="font-size:11px">${esc(authState.label)}</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px">
+          <button type="button" class="btn" style="padding:6px 10px" data-action="toggle-theme" title="Сменить тему">${appTheme === 'dark' ? '☀️' : '🌙'}</button>
+          <button type="button" class="btn btn-primary" style="font-size:12px" data-action="sync-drive">↻ Обновить</button>
+          <button type="button" class="btn" style="font-size:12px;color:#EF4444" data-action="logout">Выйти</button>
+        </div>
+      </header>
+      <main id="screenRoot" style="padding:18px;max-width:1440px;width:100%;margin:0 auto"></main>
+    </div>
+    <nav class="bottom-nav">
+      <button type="button" data-action="nav" data-tab="catalog" class="${uiState.tab === 'catalog' ? 'active' : ''}"><span class="ico">🔍</span><span>Поиск</span></button>
+      <button type="button" data-action="nav" data-tab="categories" class="${uiState.tab === 'categories' ? 'active' : ''}"><span class="ico">📁</span><span>Разделы</span></button>
+      <button type="button" data-action="nav" data-tab="pc" class="${uiState.tab === 'pc' ? 'active' : ''}"><span class="ico">🖥️</span><span>Сборка ПК</span></button>
+      <button type="button" data-action="nav" data-tab="quote" class="${uiState.tab === 'quote' ? 'active' : ''}"><span class="ico">🛒</span><span>Корзина (${cartQty})</span></button>
+      <button type="button" id="bottomMoreBtn"><span class="ico">☰</span><span>Меню</span></button>
+    </nav>
+  </div>`;
+
+  const toggleMenu = () => {
+    document.getElementById('sideNav').classList.toggle('open');
+    document.getElementById('drawerBackdrop').classList.toggle('open');
+  };
+  document.getElementById('mobileMenuBtn').onclick = toggleMenu;
+  document.getElementById('bottomMoreBtn').onclick = toggleMenu;
+  document.getElementById('drawerBackdrop').onclick = toggleMenu;
+}
+function renderView() {
+  const root = document.getElementById('screenRoot');
+  if (!root) return;
+  const activeEl = document.activeElement;
+  const activeField = activeEl?.dataset?.field || '';
+  const selStart = activeEl?.selectionStart ?? null;
+
+  const map = {
+    catalog: renderCatalog, categories: renderCategories, laptop: renderLaptopParts,
+    toner: renderToner, pc: renderPcBuilder, warehouses: renderWarehouses,
+    contacts: renderContacts, quote: renderQuote, moderation: renderModeration, settings: renderSettings
+  };
+  root.innerHTML = (map[uiState.tab] || renderCatalog)();
+
+  if (activeField) {
+    const restored = root.querySelector(`[data-field="${activeField}"]`);
+    if (restored) {
+      restored.focus();
+      if (selStart !== null && typeof restored.setSelectionRange === 'function') restored.setSelectionRange(selStart, selStart);
+    }
+  }
+  const fileInp = document.getElementById('manualFileInput');
+  if (fileInp) fileInp.onchange = e => importManualFile(e.target.files?.[0]);
+}
+
+function addToQuote(p) {
+  const found = quoteCart.find(x => x.id === p.id);
+  if (found) found.qty += 1;
+  else quoteCart.push({ id: p.id, sku: p.sku, name: p.name, price_usd: p.price_usd || 0, qty: 1 });
+  localStorage.setItem('akyol_cart_v5', JSON.stringify(quoteCart));
+  renderShell();
+  renderView();
+}
+
+document.addEventListener('click', e => {
+  const btn = e.target.closest('[data-action]');
+  if (!btn) return;
+  const a = btn.dataset.action;
+
+  if (a === 'nav') { uiState.tab = btn.dataset.tab; renderShell(); renderView(); return; }
+  if (a === 'toggle-theme' || a === 'set-theme') {
+    appTheme = a === 'set-theme' ? btn.dataset.value : (appTheme === 'dark' ? 'light' : 'dark');
+    localStorage.setItem('akyol_theme', appTheme);
+    document.documentElement.setAttribute('data-theme', appTheme);
+    renderShell(); renderView(); return;
+  }
+  if (a === 'sync-drive') { syncFromDrive(false).catch(err => showToast(`Ошибка: ${err.message}`)); return; }
+  if (a === 'logout') { localStorage.removeItem('akyol_auth_v5'); location.reload(); return; }
+  if (a === 'save-drive') { localStorage.setItem('GDRIVE_FILE_ID', document.getElementById('driveIdInput').value.trim()); showToast('ID сохранён'); return; }
+  if (a === 'save-rates') { localStorage.setItem('STORE_RATE', document.getElementById('storeRateInput').value); showToast('Курс сохранён'); renderView(); return; }
+  if (a === 'quick-filter') { uiState.stockFilter = uiState.stockFilter === btn.dataset.value ? 'all' : btn.dataset.value; uiState.limit = 48; renderView(); return; }
+  if (a === 'reset-filters') { Object.assign(uiState, { query: '', category: 'all', warehouse: 'all', stockFilter: 'all', limit: 48 }); renderView(); return; }
+  if (a === 'load-more') { uiState.limit += 48; renderView(); return; }
+  if (a === 'open-cat') { uiState.category = btn.dataset.cat; uiState.tab = 'catalog'; uiState.limit = 48; renderShell(); renderView(); return; }
+  if (a === 'open-modal') { openProductModal(btn.dataset.id, 'overview'); return; }
+  if (a === 'modal-tab') { openProductModal(btn.dataset.id, btn.dataset.tab); return; }
+  if (a === 'copy-client') { const p = products.find(x => x.id === btn.dataset.id); if (p) { navigator.clipboard.writeText(`${p.name} — ${fmt(calcTmt(p.price_usd), 0)} TMT`); showToast('Скопировано'); } return; }
+  if (a === 'copy-url') { navigator.clipboard.writeText(btn.dataset.url || ''); showToast('Ссылка скопирована'); return; }
+  if (a === 'add-quote') { const p = products.find(x => x.id === btn.dataset.id); if (p) { addToQuote(p); showToast('Добавлено в корзину'); } return; }
+  if (a === 'lp-mode') { pickerState.laptop.mode = btn.dataset.value; renderView(); return; }
+  if (a === 'lp-reset') { Object.assign(pickerState.laptop, { brand: 'all', voltage: 'all', watt: 'all', connector: 'all', diag: 'all', res: 'all', hz: 'all', pin: 'all', query: '' }); renderView(); return; }
+  if (a === 'toner-tech') { pickerState.toner.tech = btn.dataset.value; renderView(); return; }
+  if (a === 'toner-kind') { pickerState.toner.kind = btn.dataset.value; renderView(); return; }
+  if (a === 'toner-reset') { pickerState.toner = { query: '', tech: 'all', kind: 'all' }; renderView(); return; }
+  if (a === 'pc-profile') { pcState.profile = btn.dataset.value; renderView(); return; }
+  if (a === 'pc-vendor') { pcState.cpuVendor = btn.dataset.value; renderView(); return; }
+  if (a === 'pc-autobuild') { autoBuildPc(); renderView(); return; }
+  if (a === 'pc-reset') { pcState.slots = { cpu: null, cooler: null, mb: null, ram: null, gpu: null, ssd: null, hdd: null, psu: null, pc_case: null }; renderView(); return; }
+  if (a === 'pc-to-quote') { Object.values(pcState.slots).filter(Boolean).forEach(addToQuote); showToast('Сборка добавлена в корзину'); return; }
+  if (a === 'wh-tab') { whTab = btn.dataset.value; renderView(); return; }
+  if (a === 'q-inc') { quoteCart[btn.dataset.idx].qty += 1; localStorage.setItem('akyol_cart_v5', JSON.stringify(quoteCart)); renderShell(); renderView(); return; }
+  if (a === 'q-dec') { const i = btn.dataset.idx; if (quoteCart[i].qty > 1) quoteCart[i].qty -= 1; else quoteCart.splice(i, 1); localStorage.setItem('akyol_cart_v5', JSON.stringify(quoteCart)); renderShell(); renderView(); return; }
+  if (a === 'q-del') { quoteCart.splice(btn.dataset.idx, 1); localStorage.setItem('akyol_cart_v5', JSON.stringify(quoteCart)); renderShell(); renderView(); return; }
+  if (a === 'q-clear') { quoteCart = []; localStorage.setItem('akyol_cart_v5', '[]'); renderShell(); renderView(); return; }
+  if (a === 'q-copy') {
+    const lines = quoteCart.map((x, i) => `${i + 1}. ${x.name} (${x.qty} шт.) — ${fmt(calcTmt(x.price_usd) * x.qty, 0)} TMT`);
+    const sumTmt = quoteCart.reduce((s, x) => s + calcTmt(x.price_usd) * x.qty, 0);
+    navigator.clipboard.writeText(`Заказ Ak Yol Computers:\n${lines.join('\n')}\n\nИтого: ${fmt(sumTmt, 0)} TMT`);
+    showToast('Заказ скопирован'); return;
+  }
+});
+
+document.addEventListener('input', e => {
+  const f = e.target.dataset?.field;
+  if (!f) return;
+  if (f === 'cat-query') { uiState.query = e.target.value; uiState.limit = 48; renderView(); }
+  if (f === 'lp-query') { pickerState.laptop.query = e.target.value; renderView(); }
+  if (f === 'toner-query') { pickerState.toner.query = e.target.value; renderView(); }
+  if (f === 'pc-budget') { pcState.budgetTmt = Number(e.target.value) || 0; }
+});
+
+document.addEventListener('change', e => {
+  const f = e.target.dataset?.field;
+  if (!f) return;
+  if (f === 'cat-select') { uiState.category = e.target.value; uiState.limit = 48; renderView(); }
+  if (f === 'wh-select') { uiState.warehouse = e.target.value; uiState.limit = 48; renderView(); }
+  if (f === 'sort-select') { uiState.sortBy = e.target.value; renderView(); }
+  if (f === 'lp-brand') { pickerState.laptop.brand = e.target.value; renderView(); }
+  if (f === 'lp-volt') { pickerState.laptop.voltage = e.target.value; renderView(); }
+  if (f === 'lp-watt') { pickerState.laptop.watt = e.target.value; renderView(); }
+  if (f === 'lp-conn') { pickerState.laptop.connector = e.target.value; renderView(); }
+  if (f === 'lp-diag') { pickerState.laptop.diag = e.target.value; renderView(); }
+  if (f === 'lp-res') { pickerState.laptop.res = e.target.value; renderView(); }
+  if (f === 'lp-hz') { pickerState.laptop.hz = e.target.value; renderView(); }
+  if (f === 'lp-pin') { pickerState.laptop.pin = e.target.value; renderView(); }
+  if (f === 'pc-need-case') { pcState.needCase = e.target.checked; if (!pcState.needCase) pcState.slots.pc_case = null; renderView(); }
+  if (f === 'pc-need-hdd') { pcState.needHdd = e.target.checked; if (!pcState.needHdd) pcState.slots.hdd = null; renderView(); }
+  if (f === 'pc-select-slot') {
+    const slotKey = e.target.dataset.slot;
+    pcState.slots[slotKey] = products.find(x => x.id === e.target.value) || null;
+    renderView();
+  }
+});
+
+(async function bootstrap() {
+  if (!authState) { renderLoginScreen(); return; }
+  renderShell();
+  await loadCachedDatabase();
+  if (!products.length) {
+    try {
+      const r = await fetch('./mobile_stock.json.gz', { cache: 'no-store' });
+      if (r.ok) { const p = await decodeSmartResponse(r); await saveDbToCache(p); applyDatabase(p, 'локальный файл'); }
+    } catch {}
+  }
+  renderShell();
+  renderView();
+  reportUserActivity('Открыл приложение');
+  syncFromDrive(true).catch(() => {});
+  if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
+    navigator.serviceWorker.register('./sw.js').catch(() => {});
+  }
+})();

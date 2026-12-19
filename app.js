@@ -260,9 +260,9 @@ async function syncFromDrive(silent = false) {
   const fileId = (localStorage.getItem('GDRIVE_FILE_ID') || DEFAULT_DRIVE_ID).trim();
   const sources = [
     `./api/drive?id=${encodeURIComponent(fileId)}`,
+    `https://maxnov-3927.github.io/akyol-pwa/mobile_stock.json.gz?t=${Date.now()}`,
     `./mobile_stock.json.gz?t=${Date.now()}`
   ];
-
   if (!silent) showToast('Обновление базы...');
   let lastErr = null;
   for (const url of sources) {
@@ -306,7 +306,7 @@ function renderLoginScreen() {
           <div style="width:44px;height:44px;border-radius:12px;background:var(--primary);color:#fff;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:16px">AK</div>
           <div><div style="font-weight:800;font-size:18px">Ak Yol Computers</div><div class="muted" style="font-size:12px">Вход в рабочую систему</div></div>
         </div>
-        <div style="margin-bottom:12px"><label class="field-label">Ваше имя</label><input id="loginNameInput" class="field" placeholder="Например: Аман"></div>
+        <div style="margin-bottom:12px"><label class="field-label">Ваше имя</label><input id="loginNameInput" class="field" placeholder="Например: Максим"></div>
         <div style="margin-bottom:16px"><label class="field-label">Код доступа</label><input id="loginCodeInput" class="field" type="password" placeholder="Введите ваш пароль"></div>
         <button id="loginSubmitBtn" class="btn btn-primary" style="width:100%;padding:11px">Войти</button>
       </div>
